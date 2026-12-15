@@ -19,26 +19,15 @@ def _entrega_totalmente_registrada(compra):
         linea_entrega = entregadas.get(linea.id)
         if not linea_entrega:
             return False
-        if Decimal(linea_entrega.cantidad_entregada or 0) < Decimal(linea.cantidad_requerida or 0):
+        if Decimal(linea_entrega.cantidad_entregada or 0) < Decimal(linea_entrega.cantidad_requerida_neta or 0):
             return False
     return True
 
 
 def _recepcion_totalmente_confirmada(compra):
-    """Valida el recibido completo de una compra de Stock o HSE."""
-    try:
-        recepcion = compra.recepcion_inventario
-    except Exception:
-        return False
-
-    recibidas = {x.purchase_line_id: x for x in recepcion.lineas.all()}
-    for linea in compra.lineas.filter(cantidad_a_comprar__gt=0):
-        recibida = recibidas.get(linea.id)
-        if not recibida:
-            return False
-        if Decimal(recibida.cantidad_recibida or 0) < Decimal(linea.cantidad_a_comprar or 0):
-            return False
-    return True
+    """Valida únicamente las obligaciones reales de una compra de Stock/HSE."""
+    from .flujo import recepcion_completa
+    return recepcion_completa(compra)
 
 
 def sincronizar_cierres_stock_hse():

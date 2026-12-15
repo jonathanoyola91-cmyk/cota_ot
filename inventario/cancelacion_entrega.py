@@ -30,8 +30,7 @@ def cancelar_pendiente(compra_id, entrega_id, linea_id, motivo, usuario):
     ).aggregate(total=Sum("cantidad"))["total"] or Decimal("0")
     pendiente = max(
         Decimal(linea.cantidad_requerida_neta)
-        - Decimal(linea.cantidad_entregada or 0)
-        - Decimal(cancelada),
+        - Decimal(linea.cantidad_entregada or 0),
         Decimal("0"),
     )
     if pendiente <= 0:

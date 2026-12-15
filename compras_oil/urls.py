@@ -11,6 +11,7 @@ urlpatterns = [
     path("stock/nueva/", views.stock_request_create, name="stock_request_create"),
     path("historial/", views.historial_compras, name="historial"),
     path("paw/<int:pk>/", views.paw_detail, name="paw_detail"),
+    path("linea/<int:linea_id>/cancelar/", views.cancelar_linea_compra, name="cancelar_linea_compra"),
     path("linea/<int:linea_id>/enviar-finanzas/", views.enviar_linea_finanzas, name="enviar_linea_finanzas"),
     path("linea/<int:linea_id>/enviar-gerencia/", views.enviar_linea_gerencia, name="enviar_linea_gerencia"),
     path("linea/<int:linea_id>/enviar-inventario/", views.enviar_linea_inventario, name="enviar_linea_inventario"),

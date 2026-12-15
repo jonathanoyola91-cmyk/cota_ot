@@ -52,7 +52,7 @@ class BomItemInline(admin.TabularInline):
     model = BomItem
     extra = 0
 
-    # Taller no debe modificar estándar
+    # Mantener los requerimientos enviados protegidos; cancelar desde el detalle.
     readonly_fields = ("cantidad_estandar",)
 
     fields = (
@@ -90,17 +90,17 @@ class BomItemInline(admin.TabularInline):
         OJO: aquí `obj` es el BOM padre (en inline). Si ya está en SOLICITUD,
         Taller no puede modificar los items.
         """
-        if obj and obj.estado == "SOLICITUD" and request.user.groups.filter(name="Taller").exists():
+        if obj and obj.estado == "SOLICITUD":
             return False
         return super().has_change_permission(request, obj)
 
     def has_add_permission(self, request, obj=None):
-        if obj and obj.estado == "SOLICITUD" and request.user.groups.filter(name="Taller").exists():
+        if obj and obj.estado == "SOLICITUD":
             return False
         return super().has_add_permission(request, obj)
 
     def has_delete_permission(self, request, obj=None):
-        if obj and obj.estado == "SOLICITUD" and request.user.groups.filter(name="Taller").exists():
+        if obj and obj.estado == "SOLICITUD":
             return False
         return super().has_delete_permission(request, obj)
 
@@ -191,6 +191,9 @@ class BomAdmin(admin.ModelAdmin):
         updated = 0
 
         for bom in queryset:
+            if PurchaseRequest.objects.filter(bom=bom).exists():
+                messages.warning(request, f"{bom}: utilice el reenvío desde el detalle del BOM para conservar el historial.")
+                continue
             # Marcar como solicitud si no lo está
             if bom.estado != "SOLICITUD":
                 bom.estado = "SOLICITUD"
@@ -211,19 +214,22 @@ class BomAdmin(admin.ModelAdmin):
                 pr.save(update_fields=["paw_numero", "paw_nombre"])
 
             # Crear / actualizar líneas (sin tocar lo que Compras haya llenado)
-            for it in bom.items.all():
+            for it in bom.items.filter(cancelado_en__isnull=True):
                 line, created = PurchaseLine.objects.get_or_create(
                     request=pr,
-                    codigo=(it.codigo or ""),
-                    descripcion=it.descripcion,
-                    plano=(getattr(it, "plano", "") or ""),
+                    bom_item=it,
                     defaults={
+                        "codigo": it.codigo or "",
+                        "descripcion": it.descripcion,
+                        "plano": it.plano or "",
                         "unidad": getattr(it, "unidad", "") or "",
                         "cantidad_requerida": getattr(it, "cantidad_solicitada", 0) or 0,
                         "observaciones_bom": getattr(it, "observaciones", "") or "",
                     },
                 )
 
+                if created:
+                    PurchaseLine.objects.filter(pk=line.pk).update(cantidad_a_comprar=0)
                 if not created:
                     line.cantidad_requerida = getattr(it, "cantidad_solicitada", 0) or 0
                     line.observaciones_bom = getattr(it, "observaciones", "") or ""

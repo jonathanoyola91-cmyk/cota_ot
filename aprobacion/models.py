@@ -42,7 +42,7 @@ class PurchaseApproval(models.Model):
         return f"Aprobación Compras PAW {pr.paw_numero or pr.id}"
 
     def recalcular_estado(self):
-        qs = self.lineas.all()
+        qs = self.lineas.filter(purchase_line__cantidad_a_comprar__gt=0, purchase_line__tipo_pago="CREDITO")
         if not qs.exists():
             self.estado = self.Estado.PENDIENTE
             return self.estado

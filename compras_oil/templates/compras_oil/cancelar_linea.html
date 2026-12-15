@@ -1,0 +1,26 @@
+{% extends "dashboard/home.html" %}
+{% block title %}Cancelar ítem de compra{% endblock %}
+{% block page_title %}Cancelar ítem de compra{% endblock %}
+{% block content %}
+<div class="panel" style="max-width:720px;margin:0 auto;">
+    <h2>Cancelar ítem de compra</h2>
+    <p><strong>Solicitud:</strong> {{ compra }}</p>
+    <p><strong>Código:</strong> {{ linea.codigo }}</p>
+    <p><strong>Descripción:</strong> {{ linea.descripcion }}</p>
+    <p><strong>Cantidad requerida:</strong> {{ linea.cantidad_requerida }} {{ linea.unidad }}</p>
+    <p><strong>Cantidad por comprar:</strong> {{ linea.cantidad_a_comprar }} {{ linea.unidad }}</p>
+    {% if compra.origen == "PAW" %}
+        <p>Se cancelará también el requerimiento del BOM y se liberará la reserva de ese material, si existe.</p>
+    {% else %}
+        <p>Se retirará el requerimiento de reposición sin cambiar el inventario físico.</p>
+    {% endif %}
+    <p>La operación conserva el historial y no elimina registros. Si existen aprobaciones, recepciones o compromisos, se bloqueará.</p>
+    <form method="post">
+        {% csrf_token %}
+        <label for="motivo"><strong>Motivo de cancelación (obligatorio)</strong></label>
+        <textarea id="motivo" name="motivo" required rows="4" style="display:block;width:100%;max-width:100%;box-sizing:border-box;margin:10px 0 18px;"></textarea>
+        <button type="submit" class="btn" style="background:#b91c1c;color:#fff;">Confirmar cancelación</button>
+        <a class="btn btn-secondary" href="{% url 'compras_oil:paw_detail' compra.pk %}">Volver sin cancelar</a>
+    </form>
+</div>
+{% endblock %}

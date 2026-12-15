@@ -17,7 +17,7 @@ from .models import FinanceApproval, FinanceApprovalLine
 
 def sync_finance_lines(approval: FinanceApproval):
     pr = approval.purchase_request
-    contado_qs = pr.lineas.filter(tipo_pago="CONTADO")
+    contado_qs = pr.lineas.filter(tipo_pago="CONTADO", cantidad_a_comprar__gt=0, cantidad_requerida__gt=0)
 
     for pl in contado_qs:
         FinanceApprovalLine.objects.get_or_create(

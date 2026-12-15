@@ -34,7 +34,7 @@ def dashboard(request):
     for aprobacion in aprobaciones:
         lineas_credito = [
             ln for ln in aprobacion.lineas.all()
-            if (ln.tipo_pago or "").upper() == "CREDITO"
+            if (ln.tipo_pago or "").upper() == "CREDITO" and ln.purchase_line.cantidad_a_comprar > 0
         ]
 
         if not lineas_credito:
@@ -83,7 +83,7 @@ def aprobar_linea(request, linea_id):
         id=linea_id,
     )
 
-    if (linea.tipo_pago or "").upper() != "CREDITO":
+    if (linea.tipo_pago or "").upper() != "CREDITO" or linea.purchase_line.cantidad_a_comprar <= 0:
         messages.error(request, "Esta línea no corresponde a una compra a crédito.")
         return redirect("aprobacion:dashboard")
 
@@ -125,7 +125,7 @@ def rechazar_linea(request, linea_id):
         id=linea_id,
     )
 
-    if (linea.tipo_pago or "").upper() != "CREDITO":
+    if (linea.tipo_pago or "").upper() != "CREDITO" or linea.purchase_line.cantidad_a_comprar <= 0:
         messages.error(request, "Esta línea no corresponde a una compra a crédito.")
         return redirect("aprobacion:dashboard")
 

@@ -157,7 +157,7 @@ class FinanceApprovalLine(models.Model):
         )
 
     def can_be_paid_today(self, today=None) -> bool:
-        if self.pagado:
+        if self.pagado or self.purchase_line.cantidad_a_comprar <= 0:
             return False
 
         today = today or timezone.localdate()

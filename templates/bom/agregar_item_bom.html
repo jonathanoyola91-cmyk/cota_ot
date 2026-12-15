@@ -439,11 +439,13 @@
 
                         <td>
 
-                            {% if bom.estado == "BORRADOR" %}
+                            {% if item.cancelado_en %}
+                            <span class="badge">Cancelado: {{ item.motivo_cancelacion }}</span>
+                            {% elif bom.estado == "BORRADOR" %}
                             <a class="btn" href="{% url 'editar_item_bom' item.id %}">Editar</a>
                             <a class="btn btn-secondary" href="{% url 'eliminar_item_bom' item.id %}">Eliminar</a>
                             {% else %}
-                            <span class="badge">Procesado / protegido</span>
+                            <a class="btn btn-secondary" href="{% url 'eliminar_item_bom' item.id %}">Cancelar ítem</a>
                             {% endif %}
 
                         </td>

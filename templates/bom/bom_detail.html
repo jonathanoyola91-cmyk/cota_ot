@@ -49,6 +49,7 @@
                 <th>Cant. estándar</th>
                 <th>Cant. solicitada</th>
                 <th>Observaciones</th>
+                <th>Acciones</th>
             </tr>
         </thead>
         <tbody>
@@ -61,19 +62,19 @@
                 <td>{{ item.cantidad_estandar }}</td>
 
                 <td>
-                    {% if bom.estado == "BORRADOR" %}
+                    {% if bom.estado == "BORRADOR" and not item.cancelado_en %}
                         <input type="number"
                                step="0.001"
                                name="cantidad_solicitada_{{ item.id }}"
                                value="{{ item.cantidad_solicitada|unlocalize }}"
                                style="width:90px;">
                     {% else %}
-                        {{ item.cantidad_solicitada }}
+                        {% if item.cancelado_en %}<s>{{ item.cantidad_cancelada }}</s> (cancelado){% else %}{{ item.cantidad_solicitada }}{% endif %}
                     {% endif %}
                 </td>
 
                 <td>
-                    {% if bom.estado == "BORRADOR" %}
+                    {% if bom.estado == "BORRADOR" and not item.cancelado_en %}
                         <input type="text"
                                name="observaciones_{{ item.id }}"
                                value="{{ item.observaciones }}"
@@ -82,10 +83,19 @@
                         {{ item.observaciones }}
                     {% endif %}
                 </td>
+                <td>
+                    {% if item.cancelado_en %}
+                        <span class="badge">Cancelado</span> {{ item.motivo_cancelacion }}
+                    {% elif bom.estado == "BORRADOR" %}
+                        <a class="btn btn-secondary" href="{% url 'eliminar_item_bom' item.id %}">Eliminar</a>
+                    {% else %}
+                        <a class="btn btn-secondary" href="{% url 'eliminar_item_bom' item.id %}">Cancelar ítem</a>
+                    {% endif %}
+                </td>
             </tr>
             {% empty %}
             <tr>
-                <td colspan="7">BOM vacío.</td>
+                <td colspan="8">BOM vacío.</td>
             </tr>
             {% endfor %}
         </tbody>

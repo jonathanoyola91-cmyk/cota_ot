@@ -13,6 +13,7 @@ from auditoria.utils import registrar_movimiento
 from django.views.decorators.http import require_POST
 from django.db import transaction
 from django.contrib import messages
+from core.roles import tiene_rol
 
 
 @login_required
@@ -101,7 +102,7 @@ def bom_detail(request, bom_id):
     )
 
     if request.method == "POST" and bom.estado == Bom.Estado.BORRADOR:
-        for item in bom.items.all():
+        for item in bom.items.filter(cancelado_en__isnull=True):
             cantidad = request.POST.get(f"cantidad_solicitada_{item.id}")
             observacion = request.POST.get(f"observaciones_{item.id}", "")
 
@@ -157,6 +158,7 @@ def buscar_items_catalogo(request, bom_id):
 
 
 @login_required
+@transaction.atomic
 def agregar_item_bom(request, bom_id):
 
     bom = get_object_or_404(
@@ -173,6 +175,12 @@ def agregar_item_bom(request, bom_id):
     es_adicional = bom.estado != Bom.Estado.BORRADOR or request.GET.get("adicional") == "1"
 
     if request.method == "POST":
+        Bom.objects.select_for_update().get(pk=bom.pk)
+        PurchaseRequest.objects.select_for_update().filter(bom=bom).first()
+        if (PurchaseRequest.objects.filter(bom=bom, estado="CERRADA").exists()
+                or getattr(bom.workorder.paw, "estado_operativo", "") in {"EN_FACTURACION", "FACTURADO", "RADICADO"}):
+            messages.error(request, "El PAW ya está cerrado o en facturación.")
+            return redirect("bom_detail", bom_id=bom.id)
 
         catalogo_id = request.POST.get("catalogo_id")
 
@@ -284,11 +292,12 @@ def agregar_item_bom(request, bom_id):
     )
 
 
+@login_required
 def editar_item_bom(request, item_id):
     item = get_object_or_404(BomItem, id=item_id)
     bom = item.bom
 
-    if bom.estado != Bom.Estado.BORRADOR:
+    if bom.estado != Bom.Estado.BORRADOR or item.cancelado_en:
         from django.contrib import messages
         messages.error(request, "Este requerimiento ya fue enviado. Para aumentar material usa ‘Agregar requerimiento adicional’. No se modifica el histórico procesado.")
         return redirect("bom_detail", bom_id=bom.id)
@@ -311,18 +320,28 @@ def editar_item_bom(request, item_id):
     })
 
 
+@login_required
 def eliminar_item_bom(request, item_id):
     item = get_object_or_404(BomItem, id=item_id)
     bom = item.bom
 
-    if bom.estado != Bom.Estado.BORRADOR:
-        from django.contrib import messages
-        messages.error(request, "No se puede eliminar una línea ya enviada a Inventario. Usa un requerimiento adicional para nuevas necesidades.")
+    if not tiene_rol(request.user, ["TALLER", "Taller", "INGENIERIA", "ADMIN", "GERENTE", "INVENTARIO"]):
+        messages.error(request, "No tiene permiso para cancelar requerimientos.")
         return redirect("bom_detail", bom_id=bom.id)
 
     if request.method == "POST":
-        item.delete()
-        return redirect("agregar_item_bom", bom_id=bom.id)
+        if bom.estado == Bom.Estado.BORRADOR and not item.purchase_lines.exists():
+            item.delete()
+            messages.success(request, "Ítem eliminado del borrador.")
+        else:
+            from .cancelacion import cancelar_item
+            try:
+                cancelar_item(item.pk, request.POST.get("motivo"), request.user, request)
+            except ValueError as exc:
+                messages.error(request, str(exc))
+                return redirect("bom_detail", bom_id=bom.id)
+            messages.success(request, "Ítem cancelado. Las reservas pendientes se liberaron sin modificar el stock físico.")
+        return redirect("bom_detail", bom_id=bom.id)
 
     return render(request, "bom/eliminar_item_bom.html", {
         "item": item,
@@ -330,6 +349,7 @@ def eliminar_item_bom(request, item_id):
     })
 
 @login_required
+@transaction.atomic
 def enviar_bom_compras(request, bom_id):
     """
     Envía o reenvía el BOM a Inventario.
@@ -346,6 +366,12 @@ def enviar_bom_compras(request, bom_id):
     )
 
     if request.method == "POST":
+        Bom.objects.select_for_update().get(pk=bom.pk)
+        PurchaseRequest.objects.select_for_update().filter(bom=bom).first()
+        if (PurchaseRequest.objects.filter(bom=bom, estado="CERRADA").exists()
+                or getattr(bom.workorder.paw, "estado_operativo", "") in {"EN_FACTURACION", "FACTURADO", "RADICADO"}):
+            messages.error(request, "El PAW ya está cerrado o en facturación.")
+            return redirect("bom_detail", bom_id=bom.id)
         bom.marcar_solicitud()
         paw = bom.workorder.paw if bom.workorder else None
 
@@ -371,17 +397,9 @@ def enviar_bom_compras(request, bom_id):
                 compra.paw_nombre = paw.nombre_paw
                 campos_compra.append("paw_nombre")
 
-        items_bom = list(bom.items.all())
-        ids_bom_actuales = [item.id for item in items_bom]
+        items_bom = list(bom.items.filter(cancelado_en__isnull=True))
 
-        # Si nunca había sido revisada, podemos limpiar líneas que ya no estén en el BOM.
-        # Si ya pasó por Inventario/Compras, NO borramos líneas históricas para no perder
-        # proveedor, precio, aprobaciones u otra gestión comercial.
-        if not ya_estaba_revisada:
-            PurchaseLine.objects.filter(request=compra).exclude(
-                bom_item_id__in=ids_bom_actuales
-            ).delete()
-
+        # No borrar líneas históricas en un reenvío: la cancelación conserva su trazabilidad.
         lineas_nuevas = 0
         lineas_actualizadas = 0
 
@@ -417,6 +435,8 @@ def enviar_bom_compras(request, bom_id):
                 linea.cantidad_disponible = 0
 
             linea.save()
+            if linea_creada:
+                PurchaseLine.objects.filter(pk=linea.pk).update(cantidad_a_comprar=0)
 
         # Reabrir Inventario SOLO si existe un delta real pendiente.
         # Antes cualquier reenvío del BOM reactivaba la PAW, incluso después de

@@ -18,7 +18,7 @@ def sync_purchase_approval_lines(
     """
     pr = approval.purchase_request
 
-    for pl in pr.lineas.all():
+    for pl in pr.lineas.filter(cantidad_a_comprar__gt=0, cantidad_requerida__gt=0, tipo_pago="CREDITO"):
         line, created = PurchaseApprovalLine.objects.get_or_create(
             approval=approval,
             purchase_line=pl,

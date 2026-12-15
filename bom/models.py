@@ -1,4 +1,5 @@
 from django.db import models
+from django.conf import settings
 from django.utils import timezone
 
 
@@ -114,6 +115,13 @@ class BomItem(models.Model):
     observaciones = models.TextField(
         blank=True
     )
+
+    # La cancelación conserva el código, la descripción y la cantidad original.
+    cancelado_en = models.DateTimeField(null=True, blank=True, editable=False)
+    cancelado_por = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.PROTECT, related_name="requerimientos_bom_cancelados", editable=False)
+    motivo_cancelacion = models.TextField(blank=True, editable=False)
+    cantidad_cancelada = models.DecimalField(max_digits=12, decimal_places=3, default=0, editable=False)
 
     def __str__(self):
         return f"{self.bom} - {self.codigo} - {self.descripcion}"

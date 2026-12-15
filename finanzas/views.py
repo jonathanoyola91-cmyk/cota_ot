@@ -341,7 +341,7 @@ def dashboard_finanzas(request):
     historial = []
 
     for item in items:
-        lineas = list(item.lineas.all())
+        lineas = [ln for ln in item.lineas.all() if ln.pagado or ln.purchase_line.cantidad_a_comprar > 0]
 
         item.total_lineas_finanzas = len(lineas)
         item.total_pagadas = sum(1 for linea in lineas if linea.pagado)
@@ -349,7 +349,9 @@ def dashboard_finanzas(request):
 
         # Si aun existe por lo menos una linea sin pagar, permanece arriba.
         # Cuando todas las lineas quedan pagadas pasa automaticamente al historial.
-        if item.total_lineas_finanzas == 0 or item.total_pendientes > 0:
+        if item.total_lineas_finanzas == 0:
+            continue
+        if item.total_pendientes > 0:
             pendientes.append(item)
         else:
             historial.append(item)
@@ -396,7 +398,7 @@ def aprobacion_pagos(request):
             "purchase_line",
             "purchase_line__proveedor",
         ).filter(
-            pagado=False
+            pagado=False, purchase_line__cantidad_a_comprar__gt=0
         ).order_by(
             "approval__purchase_request__paw_numero",
             "purchase_line__id",
@@ -461,7 +463,7 @@ def aprobar_paw_pago(request, approval_id):
         FinanceApproval.objects.select_related("purchase_request"),
         pk=approval_id,
     )
-    lineas = list(approval.lineas.filter(pagado=False))
+    lineas = list(approval.lineas.filter(pagado=False, purchase_line__cantidad_a_comprar__gt=0))
     decisiones_validas = {"PENDIENTE", "APROBADO", "PROGRAMADO", "EN_ESPERA", "RECHAZADO"}
     actualizadas = 0
 
@@ -523,6 +525,9 @@ def aprobar_linea_pago(request, linea_id):
     linea = get_object_or_404(FinanceApprovalLine, id=linea_id)
 
     if request.method == "POST":
+        if linea.purchase_line.cantidad_a_comprar <= 0:
+            messages.error(request, "El ítem no requiere compra.")
+            return redirect("finanzas:aprobacion_pagos")
         decision = request.POST.get("decision")
         scheduled_date = request.POST.get("scheduled_date") or None
         nota_admin = request.POST.get("nota_admin", "")
@@ -611,7 +616,7 @@ def marcar_pagado(request, linea_id):
          
         approval = linea.approval
 
-        lineas_pendientes = approval.lineas.filter(pagado=False).exists()
+        lineas_pendientes = approval.lineas.filter(pagado=False, purchase_line__cantidad_a_comprar__gt=0).exists()
 
         if not lineas_pendientes:
             approval.estado = "APROBADO"

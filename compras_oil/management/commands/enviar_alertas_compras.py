@@ -8,6 +8,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.core.management.base import BaseCommand
 
 from compras_oil.models import PurchaseRequest
+from compras_oil.flujo import revision_pendiente
 from inventario.models import InventoryReceptionLine
 
 
@@ -57,6 +58,8 @@ class Command(BaseCommand):
         # ANALIZAR CADA PAW
         # =====================================================
         for compra in compras:
+            if revision_pendiente(compra):
+                continue
 
             pendientes = []
 

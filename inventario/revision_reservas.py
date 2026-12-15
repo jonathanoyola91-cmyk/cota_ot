@@ -3,7 +3,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.contrib import messages
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Sum, Q
 from django.shortcuts import redirect, render
 from django.utils import timezone
 
@@ -23,46 +23,21 @@ def faltante_reserva(requerida, entregada, consumida, liberada, reservada):
 
 
 def _validar_recalculo(compra, filas, adicionales):
-    """Recalcula compras cotizadas; las compras ya tramitadas requieren conciliación propia."""
-    from finanzas.models import FinanceApproval
-    from aprobacion.models import PurchaseApproval
-
-    for modelo in (FinanceApproval, PurchaseApproval):
-        for aprobacion in modelo.objects.select_for_update().filter(purchase_request=compra):
-            if str(aprobacion.estado).upper() in ("APROBADO", "APROBADA", "PROGRAMADO", "PAGADO"):
-                raise ValueError("La compra ya tiene aprobación o pago. No se recalculó ninguna cantidad.")
+    """Recalcula solo ítems sin compromiso; otros ítems conservan su historia."""
     cambios = []
     for fila in filas:
         linea = fila["linea"]
-        # No convertir compras recibidas en disponibilidad inicial: borraría su historial comercial.
-        if (fila["recibida"] or fila["entregada"] or fila["liberada"] or fila.get("cancelada", 0)
-                or InventoryReceptionLine.objects.filter(purchase_line=linea).exists()):
-            raise ValueError(
-                f"{linea.codigo}: ya tiene recepción, entrega o liberación. "
-                "Puede guardar reservas, pero debe conciliar la compra existente antes de recalcularla."
-            )
+        if fila["protegida"]:
+            if adicionales.get(linea.pk, Decimal("0")):
+                raise ValueError(f"{linea.codigo}: tiene un compromiso comercial o movimiento contabilizado.")
+            continue
         nueva = max(fila["faltante"] - adicionales.get(linea.pk, Decimal("0")), Decimal("0"))
-        # Las aprobaciones por ítem pueden existir sin aprobación del encabezado.
-        for relacion in ("finance_line", "purchase_approval_line"):
-            aprobacion = getattr(linea, relacion, None)
-            if aprobacion is None:
-                continue
-            decision = str(getattr(aprobacion, "decision", "")).upper()
-            estado = str(getattr(aprobacion, "estado_aprobacion", "")).upper()
-            if (getattr(aprobacion, "pagado", False)
-                    or decision in ("APROBADO", "PROGRAMADO") or estado == "APROBADO"):
-                raise ValueError(f"{linea.codigo}: ya tiene aprobación o pago; no se recalculó la compra.")
-            if nueva != linea.cantidad_a_comprar:
-                raise ValueError(
-                    f"{linea.codigo}: ya fue enviado a Finanzas o Gerencia. "
-                    "Debe retirarse de esa revisión antes de cambiar la cantidad cotizada."
-                )
         cambios.append((linea, nueva))
     return cambios
 
 
 def _filas(compra, bloquear=False):
-    lineas = compra.lineas.order_by("pk")
+    lineas = compra.lineas.filter(cantidad_requerida__gt=0).order_by("pk")
     if bloquear:
         lineas = lineas.select_for_update()
     resultado = []
@@ -88,10 +63,22 @@ def _filas(compra, bloquear=False):
         cancelada = DeliveryPendingCancellation.objects.filter(delivery_line__purchase_line=linea).aggregate(
             total=Sum("cantidad"))["total"] or Decimal("0")
         faltante = max(faltante - cancelada, Decimal("0"))
-        resultado.append(dict(linea=linea, stock=stock, reservada=activa,
+        protegida = bool(recibida or entregada or consumida or liberada or cancelada
+            or InventoryReceptionLine.objects.filter(purchase_line=linea).filter(
+                Q(cantidad_esperada__gt=0) | Q(cantidad_recibida__gt=0)).exists()
+            or getattr(linea, "finance_line", None) is not None
+            or getattr(linea, "purchase_approval_line", None) is not None)
+        # Facturas o abonos del proveedor también son compromisos.
+        if not protegida and linea.proveedor_id:
+            from finanzas.models import SupplierInvoice
+            protegida = SupplierInvoice.objects.filter(
+                purchase_request=compra, supplier_id=linea.proveedor_id,
+            ).filter(Q(abonos__isnull=False) | ~Q(numero_factura_proveedor="") |
+                     Q(fecha_factura_proveedor__isnull=False)).exists()
+        resultado.append(dict(linea=linea, stock=stock, reservada=activa, protegida=protegida,
             cancelada=cancelada,
             entregada=max(entregada, consumida), liberada=liberada, recibida=recibida,
-            faltante=faltante, disponible=disponible, maximo=min(disponible, faltante),
+            faltante=faltante, disponible=disponible, maximo=Decimal("0") if protegida else min(disponible, faltante),
             catalogo_ambiguo=len(stocks) > 1))
     return resultado
 
@@ -139,7 +126,10 @@ def revisar_reservas(request, compra):
                     stock = InventoryStock.objects.get(pk=stock_id)
                     stock.cantidad_reservada += cantidad
                     stock.save(update_fields=["cantidad_reservada", "actualizado_en"])
-                sin_cubrir = any(f["faltante"] > adicionales.get(f["linea"].pk, 0) for f in filas)
+                sin_cubrir = any(
+                    (f["linea"].cantidad_a_comprar > 0 if f["protegida"]
+                     else f["faltante"] > adicionales.get(f["linea"].pk, 0)) for f in filas
+                )
                 # Guardar es un borrador; solo Finalizar cierra la revisión, incluso sin faltantes.
                 compra.revision_reservas_pendiente = not finalizar
                 campos = ["revision_reservas_pendiente", "actualizado_en"]
@@ -162,8 +152,9 @@ def revisar_reservas(request, compra):
                     compra.inventario_revisado_por = request.user
                     campos += ["inventario_revisado_en", "inventario_revisado_por"]
                     paw = compra.bom.workorder.paw
-                    paw.estado_operativo = "EN_COMPRAS" if sin_cubrir else "MATERIAL_RECIBIDO"
-                    paw.save(update_fields=["estado_operativo"])
+                    if paw.estado_operativo in {"EN_REVISION_INVENTARIO", "EN_COMPRAS", "EN_INVENTARIO"}:
+                        paw.estado_operativo = "EN_COMPRAS" if sin_cubrir else "MATERIAL_RECIBIDO"
+                        paw.save(update_fields=["estado_operativo"])
                 compra.save(update_fields=campos)
                 from .entrega_sync import sincronizar_entrega_existente
                 sincronizar_entrega_existente(compra.pk)

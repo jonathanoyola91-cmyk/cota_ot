@@ -293,7 +293,7 @@
             {% endif %}
         </div>
 
-        {% if compra.estado == "BORRADOR" %}
+        {% if compra.estado == "BORRADOR" and not gestion_compras_finalizada %}
             <div class="flow-warning">
                 ⚠️ Guarda proveedor, precio y tipo de pago antes de enviar cada ítem a aprobación.
             </div>
@@ -313,7 +313,9 @@
             </div>
 
             <span class="flow-btn {% if compra.estado == 'CERRADA' %}step-done{% else %}step-pending{% endif %}">
-                {% if compra.estado == "CERRADA" %}
+                {% if stock_cancelado %}
+                    Compra de reposición cancelada
+                {% elif compra.estado == "CERRADA" %}
                     ✅ Compra cerrada automáticamente
                 {% elif compra.origen == "STOCK" or compra.origen == "HSE" %}
                     ⚪ Cierre automático al confirmar recibido en Inventario
@@ -327,6 +329,35 @@
     {% endif %}
 </div>
 
+{% if lineas_stock %}
+<div class="panel" style="margin-bottom:16px;">
+    <h3>Material cubierto por Inventario (no requiere compra)</h3>
+    <table><thead><tr><th>Código</th><th>Descripción</th><th>Cantidad requerida</th><th>Stock asignado</th></tr></thead><tbody>
+    {% for linea in lineas_stock %}
+        <tr><td>{{ linea.codigo }}</td><td>{{ linea.descripcion }}</td><td>{{ linea.cantidad_requerida }}</td><td>{{ linea.cantidad_disponible }}</td></tr>
+    {% endfor %}
+    </tbody></table>
+</div>
+{% endif %}
+{% if lineas_canceladas_compras or lineas_canceladas_bom %}
+<div class="panel" style="margin-bottom:16px;">
+    <h3>Ítems cancelados (historial)</h3>
+    <div style="overflow-x:auto;">
+    <table><thead><tr><th>Código</th><th>Descripción</th><th>Cant. original</th><th>Motivo</th><th>Cancelado por / fecha</th></tr></thead><tbody>
+    {% for registro in lineas_canceladas_compras %}
+        <tr><td>{{ registro.datos_anteriores.codigo }}</td><td>{{ registro.datos_anteriores.descripcion }}</td>
+            <td>{{ registro.datos_anteriores.cantidad_requerida }}</td><td>{{ registro.descripcion }}</td>
+            <td>{{ registro.usuario|default:"Sistema" }} · {{ registro.fecha|date:"d/m/Y H:i" }}</td></tr>
+    {% endfor %}
+    {% for linea in lineas_canceladas_bom %}
+        <tr><td>{{ linea.codigo }}</td><td>{{ linea.descripcion }}</td>
+            <td>{{ linea.bom_item.cantidad_cancelada }}</td><td>{{ linea.bom_item.motivo_cancelacion }}</td>
+            <td>{{ linea.bom_item.cancelado_por|default:"Sistema" }} · {{ linea.bom_item.cancelado_en|date:"d/m/Y H:i" }}</td></tr>
+    {% endfor %}
+    </tbody></table>
+    </div>
+</div>
+{% endif %}
 <form method="post" id="purchase-lines-form">
     {% csrf_token %}
     {{ formset.management_form }}
@@ -418,6 +449,10 @@
                                     {% endif %}
                                 {% else %}
                                     <span style="color:#64748b;font-size:12px;font-weight:800;">-</span>
+                                {% endif %}
+                                {% if form.instance.puede_cancelar %}
+                                    <a class="line-action-btn" style="background:#b91c1c;text-decoration:none;"
+                                       href="{% url 'compras_oil:cancelar_linea_compra' form.instance.id %}">Cancelar ítem</a>
                                 {% endif %}
                             </div>
                         </td>

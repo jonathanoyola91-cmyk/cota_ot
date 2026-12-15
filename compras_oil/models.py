@@ -213,6 +213,8 @@ class PurchaseLine(models.Model):
         # ✅ Arrastrar datos desde BOM ITEM (si está enlazado)
         if self.bom_item_id:
             bi = self.bom_item
+            if bi.cancelado_en:
+                self.cantidad_requerida = self.cantidad_disponible = self.cantidad_revisada_inventario = Decimal("0")
 
             # Si están vacíos, se rellenan desde BOM Item
             if not self.plano:

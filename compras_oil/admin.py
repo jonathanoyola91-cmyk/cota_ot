@@ -207,13 +207,20 @@ class PurchaseRequestAdmin(admin.ModelAdmin):
 
     @admin.action(description="Enviar a Inventario")
     def enviar_a_inventario(self, request, queryset):
+        from .views import _estado_flujo_linea, _compra_bloqueada_por_operacion
         for pr in queryset:
+            if _compra_bloqueada_por_operacion(pr):
+                continue
+            aprobadas = [ln for ln in pr.lineas.filter(cantidad_a_comprar__gt=0, cantidad_requerida__gt=0)
+                         if _estado_flujo_linea(ln)["aprobado"]]
+            if not aprobadas:
+                continue
             recepcion, _ = InventoryReception.objects.get_or_create(
                 purchase_request=pr,
                 defaults={"creado_por": request.user},
             )
 
-            for ln in pr.lineas.all():
+            for ln in aprobadas:
                 InventoryReceptionLine.objects.get_or_create(
                     recepcion=recepcion,
                     purchase_line=ln,

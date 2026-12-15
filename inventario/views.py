@@ -76,12 +76,13 @@ def inventario_dashboard(request):
             if Decimal(linea.cantidad_esperada or 0) > 0
             and Decimal(getattr(linea.purchase_line, "cantidad_a_comprar", 0) or 0) > 0
         ]
-        total = len(lineas)
+        total = r.purchase_request.lineas.filter(cantidad_requerida__gt=0, cantidad_a_comprar__gt=0).count()
         listas = 0
         parciales = 0
 
         for linea in lineas:
-            esperada = Decimal(linea.cantidad_esperada or 0)
+            esperada = max(Decimal(linea.cantidad_esperada or 0),
+                           Decimal(linea.purchase_line.cantidad_a_comprar or 0))
             recibida = Decimal(linea.cantidad_recibida or 0)
 
             if esperada > 0 and recibida >= esperada:
@@ -92,13 +93,15 @@ def inventario_dashboard(request):
         r.total_lineas = total
         r.lineas_listas = listas
         r.lineas_parciales = parciales
-        r.recepcion_completa = total > 0 and listas == total
+        r.recepcion_completa = total > 0 and _material_comprado_completamente_recibido(r.purchase_request)
 
         if total > 0:
             r.porcentaje = round((listas / total) * 100)
         else:
             r.porcentaje = 0
 
+        if not total:
+            continue  # encabezado histórico sin ítems reales
         if r.recepcion_completa:
             recepciones_completas.append(r)
         else:
@@ -225,7 +228,7 @@ def inventario_dashboard(request):
             continue
         except Exception:
             pass
-        if _material_comprado_completamente_recibido(compra):
+        if compra.lineas.filter(cantidad_requerida__gt=0).exists() and _material_comprado_completamente_recibido(compra):
             listos_para_entrega.append(compra)
 
     return render(request, "inventario/dashboard.html", {
@@ -256,15 +259,21 @@ def inventario_dashboard(request):
 
 @login_required
 @inventario_required
+@transaction.atomic
 def revision_bom_detail(request, pk):
     """Revisa únicamente el delta pendiente del BOM y crea reservas sin mover existencia física."""
     from compras_oil.models import PurchaseRequest
     from .models import InventoryStock, InventoryReservation
 
+    if request.method == "POST":
+        get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=pk)
     compra = get_object_or_404(
         PurchaseRequest.objects.select_related("bom", "bom__workorder", "creado_por")
         .prefetch_related("lineas__bom_item"), pk=pk,
     )
+    if compra.estado == "CERRADA" or (compra.bom_id and compra.bom.workorder.paw.estado_operativo in {"EN_FACTURACION", "FACTURADO", "RADICADO"}):
+        messages.error(request, "No se puede revisar un PAW cerrado o en facturación.")
+        return redirect("inventario:dashboard")
 
     # Una ampliación del BOM debe revisarse como delta, aunque el PAW tenga
     # órdenes anteriores aprobadas/recibidas. No recalcular compras históricas.
@@ -295,6 +304,7 @@ def revision_bom_detail(request, pk):
             return redirect("inventario:revision_bom_detail", pk=compra.pk)
 
         errores, cantidades = [], {}
+        reservado_por_stock = {}
         with transaction.atomic():
             for linea in lineas:
                 pendiente = Decimal(linea.cantidad_pendiente_inventario or 0)
@@ -304,7 +314,7 @@ def revision_bom_detail(request, pk):
                 except Exception:
                     errores.append(f"Cantidad inválida para {linea.codigo or linea.descripcion}.")
                     continue
-                if solicitada < 0 or solicitada > pendiente:
+                if not solicitada.is_finite() or solicitada.as_tuple().exponent < -3 or solicitada < 0 or solicitada > pendiente:
                     errores.append(
                         f"La reserva de {linea.codigo or linea.descripcion} debe estar entre 0 y {pendiente}."
                     )
@@ -313,7 +323,7 @@ def revision_bom_detail(request, pk):
                 stock = InventoryStock.objects.select_for_update().filter(
                     empresa=empresa_stock, codigo__iexact=(linea.codigo or "").strip()
                 ).first()
-                disponible_real = Decimal(stock.cantidad_disponible) if stock else Decimal("0")
+                disponible_real = max(Decimal(stock.cantidad_disponible) - reservado_por_stock.get(stock.pk, Decimal("0")), Decimal("0")) if stock else Decimal("0")
                 if solicitada > disponible_real:
                     errores.append(
                         f"{linea.codigo or linea.descripcion}: intentas reservar {solicitada}, "
@@ -321,6 +331,8 @@ def revision_bom_detail(request, pk):
                     )
                     continue
                 cantidades[linea.id] = (solicitada, stock)
+                if stock:
+                    reservado_por_stock[stock.pk] = reservado_por_stock.get(stock.pk, Decimal("0")) + solicitada
 
             if errores:
                 transaction.set_rollback(True)
@@ -418,22 +430,8 @@ def revision_bom_detail(request, pk):
 
 
 def _material_comprado_completamente_recibido(compra):
-    """True si cada faltante que debía comprarse ya fue recibido por Inventario."""
-    lineas_compra = list(compra.lineas.filter(cantidad_a_comprar__gt=0))
-    if not lineas_compra:
-        return True
-    try:
-        recepcion = compra.recepcion_inventario
-    except Exception:
-        return False
-    recibidas = {x.purchase_line_id: x for x in recepcion.lineas.all()}
-    for linea in lineas_compra:
-        r = recibidas.get(linea.id)
-        if not r:
-            return False
-        if Decimal(r.cantidad_recibida or 0) < Decimal(linea.cantidad_a_comprar or 0):
-            return False
-    return True
+    from compras_oil.flujo import recepcion_completa
+    return recepcion_completa(compra)
 
 
 @require_POST
@@ -453,6 +451,9 @@ def generar_entrega(request, pk):
         messages.error(request, "Primero debes revisar el BOM en Inventario.")
         return redirect("inventario:revision_bom_detail", pk=compra.pk)
 
+    if not compra.lineas.filter(cantidad_requerida__gt=0).exists():
+        messages.error(request, "No hay materiales activos para entregar.")
+        return redirect("inventario:dashboard")
     if not _material_comprado_completamente_recibido(compra):
         messages.error(request, "Aún existen materiales comprados pendientes de recepción.")
         return redirect("inventario:dashboard")
@@ -964,7 +965,7 @@ def recepcion_detail(request, pk):
         try:
             paw = recepcion.purchase_request.bom.workorder.paw
 
-            if total > 0 and listas == total:
+            if total > 0 and _material_comprado_completamente_recibido(recepcion.purchase_request):
                 paw.estado_operativo = "MATERIAL_RECIBIDO"
             elif listas > 0 or parciales > 0:
                 paw.estado_operativo = "MATERIAL_PARCIAL"
@@ -1021,7 +1022,7 @@ def recepcion_detail(request, pk):
 
         # Primero 80%. Si una recepción pasa directamente de <80 a 100,
         # se envía únicamente la alerta de 100% para evitar dos correos simultáneos.
-        if porcentaje_recepcion >= 100 and not recepcion.notificacion_100_en:
+        if porcentaje_recepcion >= 100 and _material_comprado_completamente_recibido(recepcion.purchase_request) and not recepcion.notificacion_100_en:
             enviados = _enviar_alerta_recepcion(
                 recepcion=recepcion,
                 porcentaje=100,
@@ -1108,6 +1109,9 @@ def recepcion_retirar_linea(request, pk, linea_pk):
             messages.error(request, "No se puede retirar esta línea porque ya tiene recepción contabilizada.")
             return redirect("inventario:recepcion_detail", pk=pk)
 
+        if linea.purchase_line.cantidad_a_comprar > 0:
+            messages.error(request, "Este ítem todavía es una obligación de Compras. Primero debe conciliarse o cancelarse el requerimiento.")
+            return redirect("inventario:recepcion_detail", pk=pk)
         codigo = linea.codigo or getattr(linea.purchase_line, "codigo", "") or "-"
         linea.cantidad_esperada = Decimal("0")
         nota = "Retirada de recepción por Inventario (línea histórica/no aplicable)."

@@ -3,11 +3,12 @@ from io import BytesIO
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 from django.http import HttpResponse
 from django.shortcuts import render, get_object_or_404, redirect
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_POST, require_http_methods
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -20,6 +21,8 @@ from openpyxl.utils import get_column_letter
 from core.roles import tiene_rol
 from .forms import SupplierForm, StockPurchaseRequestForm
 from .models import PurchaseRequest, PurchaseLine, Supplier
+from .flujo import lineas_reales, recepcion_completa, revision_pendiente
+from .cancelacion import ACCION_CANCELACION, cancelar_linea, motivo_bloqueo
 
 
 def _get_paw_from_compra(compra):
@@ -36,11 +39,11 @@ def _estado_es_aprobado(obj):
 
 
 def _tiene_lineas_contado(compra):
-    return compra.lineas.filter(cantidad_requerida__gt=0, tipo_pago="CONTADO").exists()
+    return lineas_reales(compra).filter(tipo_pago="CONTADO").exists()
 
 
 def _tiene_lineas_credito(compra):
-    return compra.lineas.filter(cantidad_requerida__gt=0, tipo_pago="CREDITO").exists()
+    return lineas_reales(compra).filter(tipo_pago="CREDITO").exists()
 
 
 def _finanzas_aprobado(compra):
@@ -144,7 +147,7 @@ def _resumen_aprobaciones(compra):
         "contado_aprobado": contado_aprobado,
         "credito_total": credito_total,
         "credito_aprobado": credito_aprobado,
-        "todas_aprobadas": total > 0 and aprobadas == total,
+        "todas_aprobadas": aprobadas == total,
     }
 
 
@@ -164,47 +167,11 @@ def _linea_en_inventario(linea):
     except Exception:
         return False
 
-    return InventoryReceptionLine.objects.filter(purchase_line=linea).exists()
+    return InventoryReceptionLine.objects.filter(purchase_line=linea, cantidad_esperada__gt=0).exists()
 
 
 def _recepcion_completa(compra):
-    """
-    La recepción solo se considera completa cuando existe recepción
-    y todas sus líneas reales tienen cantidad recibida completa.
-    Esto evita entregar a taller o cerrar compra solo por haber creado
-    el registro de recepción.
-    """
-    try:
-        from inventario.models import InventoryReception
-    except Exception:
-        return False
-
-    recepcion = (
-        InventoryReception.objects
-        .filter(purchase_request=compra)
-        .prefetch_related("lineas")
-        .first()
-    )
-
-    if not recepcion:
-        return False
-
-    lineas = list(recepcion.lineas.all())
-
-    if not lineas:
-        return False
-
-    for linea in lineas:
-        esperada = Decimal(linea.cantidad_esperada or 0)
-        recibida = Decimal(linea.cantidad_recibida or 0)
-
-        if esperada > 0 and recibida < esperada:
-            return False
-
-        if str(getattr(linea, "estado", "")).upper() == "PENDIENTE":
-            return False
-
-    return True
+    return recepcion_completa(compra)
 
 
 def _get_entrega(compra):
@@ -222,7 +189,7 @@ def _get_entrega(compra):
 
 def _compra_bloqueada_por_operacion(compra):
     """Después de que Inventario toma la entrega, Compras queda solo lectura."""
-    if compra.estado == PurchaseRequest.Estado.CERRADA:
+    if compra.estado == PurchaseRequest.Estado.CERRADA or revision_pendiente(compra):
         return True
 
     # La entrega física pertenece a Inventario. Desde su creación, Compras no
@@ -248,7 +215,7 @@ def _entrega_completa(compra):
         return False
 
     for linea in lineas:
-        requerida = Decimal(linea.cantidad_requerida or 0)
+        requerida = Decimal(linea.cantidad_requerida_neta or 0)
         entregada = Decimal(linea.cantidad_entregada or 0)
         if requerida > 0 and entregada < requerida:
             return False
@@ -314,13 +281,13 @@ def dashboard(request):
             # Solo se contabilizan líneas reales: cantidad requerida mayor a cero.
             total_lineas=Count(
                 "lineas",
-                filter=Q(lineas__cantidad_requerida__gt=0),
+                filter=Q(lineas__cantidad_a_comprar__gt=0, lineas__cantidad_requerida__gt=0),
                 distinct=True,
             ),
             lineas_diligenciadas=Count(
                 "lineas",
                 filter=(
-                    Q(lineas__cantidad_requerida__gt=0) &
+                    Q(lineas__cantidad_requerida__gt=0, lineas__cantidad_a_comprar__gt=0) &
                     Q(lineas__proveedor__isnull=False) &
                     Q(lineas__precio_unitario__isnull=False)
                 ),
@@ -329,7 +296,7 @@ def dashboard(request):
             lineas_pagadas=Count(
                 "lineas__finance_line",
                 filter=(
-                    Q(lineas__cantidad_requerida__gt=0) &
+                    Q(lineas__cantidad_requerida__gt=0, lineas__cantidad_a_comprar__gt=0) &
                     Q(lineas__finance_line__pagado=True)
                 ),
                 distinct=True,
@@ -338,18 +305,27 @@ def dashboard(request):
         .order_by("-actualizado_en")
     )
 
+    activas, finalizadas = [], []
     for compra in compras:
+        if revision_pendiente(compra):
+            continue
         compra.porcentaje_avance = int(
             (compra.lineas_diligenciadas / compra.total_lineas) * 100
         ) if compra.total_lineas > 0 else 0
 
+        if recepcion_completa(compra):
+            finalizadas.append(compra)
+        else:
+            activas.append(compra)
+
     context = {
-        "compras": compras,
+        "compras": activas,
+        "compras_finalizadas": finalizadas,
         "total_solicitudes": compras_all.count(),
         "total_borrador": compras_all.filter(estado="BORRADOR").count(),
         "total_revision": compras_all.filter(estado="EN_REVISION").count(),
         "total_cerrada": compras_all.filter(estado="CERRADA").count(),
-        "total_activas": compras.count(),
+        "total_activas": len(activas),
     }
 
     return render(request, "compras_oil/dashboard.html", context)
@@ -414,12 +390,12 @@ def historial_compras(request):
         .annotate(
             total_lineas=Count(
                 "lineas",
-                filter=Q(lineas__cantidad_requerida__gt=0),
+                filter=Q(lineas__cantidad_a_comprar__gt=0, lineas__cantidad_requerida__gt=0),
                 distinct=True,
             ),
             total_proveedores=Count(
                 "lineas__proveedor",
-                filter=Q(lineas__cantidad_requerida__gt=0),
+                filter=Q(lineas__cantidad_a_comprar__gt=0, lineas__cantidad_requerida__gt=0),
                 distinct=True,
             ),
         )
@@ -554,7 +530,7 @@ def purchase_request_pdf(request, pk: int):
         cell_style.fontSize = 8
         cell_style.leading = 9
 
-        for ln in pr.lineas.filter(cantidad_requerida__gt=0):
+        for ln in lineas_reales(pr):
             a = Decimal(ln.cantidad_a_comprar or 0)
             p = Decimal(ln.precio_unitario or 0)
             subtotal = a * p
@@ -648,7 +624,7 @@ def purchase_request_excel(request, pk: int):
 
     total = Decimal("0")
 
-    for ln in pr.lineas.filter(cantidad_requerida__gt=0):
+    for ln in lineas_reales(pr):
         a = Decimal(ln.cantidad_a_comprar or 0)
         p = Decimal(ln.precio_unitario or 0)
         subtotal = a * p
@@ -687,7 +663,10 @@ def purchase_request_excel(request, pk: int):
 
 
 @login_required
+@transaction.atomic
 def paw_detail(request, pk):
+    if request.method == "POST":
+        get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=pk)
     compra = get_object_or_404(
         PurchaseRequest.objects
         .select_related("bom", "bom__workorder", "creado_por")
@@ -703,7 +682,7 @@ def paw_detail(request, pk):
 
     # El BOM primero debe ser validado por Inventario.
     # ADMIN conserva acceso de soporte para no bloquear PAW históricos.
-    if (compra.origen == PurchaseRequest.Origen.PAW and not compra.inventario_revisado_en
+    if (revision_pendiente(compra)
             and not tiene_rol(request.user, ["ADMIN"])):
         messages.warning(
             request,
@@ -711,8 +690,8 @@ def paw_detail(request, pk):
         )
         return redirect("compras_oil:dashboard")
 
-    queryset = compra.lineas.filter(cantidad_requerida__gt=0).order_by("id")
-    compra_bloqueada = _compra_bloqueada_por_operacion(compra)
+    queryset = lineas_reales(compra).order_by("id")
+    compra_bloqueada = _compra_bloqueada_por_operacion(compra) or recepcion_completa(compra)
 
     if request.method == "POST":
         if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
@@ -732,6 +711,10 @@ def paw_detail(request, pk):
 
         formset = PurchaseLineFormSet(request.POST, queryset=queryset)
         if formset.is_valid():
+            permitidas = set(queryset.values_list("pk", flat=True))
+            if any(f.instance.pk not in permitidas for f in formset.forms):
+                messages.error(request, "La solicitud contiene líneas que no corresponden a esta compra.")
+                return redirect("compras_oil:paw_detail", pk=compra.pk)
             formset.save()
             messages.success(request, "Solicitud de compra actualizada correctamente.")
             return redirect("compras_oil:paw_detail", pk=compra.pk)
@@ -753,6 +736,10 @@ def paw_detail(request, pk):
         form.instance.flujo_aprobado = info["aprobado"]
         form.instance.flujo_enviado = info["enviado"]
         form.instance.en_inventario = _linea_en_inventario(form.instance)
+        form.instance.puede_cancelar = False
+        if (form.instance.pk and not compra_bloqueada
+                and tiene_rol(request.user, ["COMPRAS", "ADMIN"])):
+            form.instance.puede_cancelar = not motivo_bloqueo(form.instance, compra)
         form.instance.puede_enviar_inventario = (
             info["aprobado"]
             and not form.instance.en_inventario
@@ -797,7 +784,39 @@ def paw_detail(request, pk):
     puede_generar_entrega = False
     puede_cerrar_compra = False
 
-    if compra_bloqueada:
+    # Mostrar cancelaciones del BOM y las realizadas directamente desde Compras.
+    from auditoria.models import MovimientoSistema
+    registros_cancelacion = MovimientoSistema.objects.filter(
+        modulo="COMPRAS", accion=ACCION_CANCELACION, objeto_tipo="PurchaseLine",
+        objeto_id__in=compra.lineas.filter(cantidad_requerida=0).values("pk"),
+    ).select_related("usuario")
+    lineas_canceladas_compras = []
+    ids_canceladas_compras = set()
+    for registro in registros_cancelacion:
+        if registro.objeto_id not in ids_canceladas_compras:
+            lineas_canceladas_compras.append(registro)
+            ids_canceladas_compras.add(registro.objeto_id)
+    lineas_canceladas_bom = compra.lineas.filter(
+        cantidad_requerida=0, bom_item__cancelado_en__isnull=False
+    ).exclude(pk__in=ids_canceladas_compras).select_related("bom_item__cancelado_por")
+
+    stock_cancelado = (compra.origen == PurchaseRequest.Origen.STOCK
+                       and compra.estado == PurchaseRequest.Estado.CERRADA
+                       and bool(lineas_canceladas_compras)
+                       and not compra.lineas.filter(cantidad_requerida__gt=0).exists())
+
+    if stock_cancelado:
+        siguiente_paso = "Solicitud de reposición cancelada; no requiere recepción"
+    elif revision_pendiente(compra):
+        siguiente_paso = "Inventario debe finalizar la revisión de cantidades"
+    elif flujo_recepcion_ok:
+        if resumen["total"] == 0:
+            siguiente_paso = ("No requiere compra; material cubierto por Inventario"
+                              if compra.lineas.filter(cantidad_requerida__gt=0).exists()
+                              else "No quedan requerimientos activos")
+        else:
+            siguiente_paso = "Gestión de Compras finalizada: todo el material comprado fue recibido"
+    elif compra_bloqueada:
         siguiente_paso = "Compras bloqueado: Inventario y Taller continúan el proceso"
     elif lineas_aprobadas_pendientes_inventario:
         siguiente_paso = (
@@ -824,6 +843,11 @@ def paw_detail(request, pk):
         "puede_compras": tiene_rol(request.user, ["COMPRAS", "ADMIN"]),
         "puede_editar_compra": tiene_rol(request.user, ["COMPRAS", "ADMIN"]) and not compra_bloqueada,
         "compra_bloqueada": compra_bloqueada,
+        "gestion_compras_finalizada": flujo_recepcion_ok,
+        "lineas_stock": compra.lineas.filter(cantidad_requerida__gt=0, cantidad_a_comprar=0),
+        "lineas_canceladas_compras": lineas_canceladas_compras,
+        "lineas_canceladas_bom": lineas_canceladas_bom,
+        "stock_cancelado": stock_cancelado,
         "paw": paw,
         "resumen_aprobaciones": resumen,
         "flujo_recepcion_creada": flujo_recepcion_creada,
@@ -841,8 +865,33 @@ def paw_detail(request, pk):
     })
 
 
+@login_required
+@require_http_methods(["GET", "POST"])
+def cancelar_linea_compra(request, linea_id):
+    if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
+        messages.error(request, "No tienes permiso para cancelar líneas de compra.")
+        return redirect("/")
+    linea = get_object_or_404(PurchaseLine.objects.select_related("request", "bom_item"), pk=linea_id)
+    compra = linea.request
+    if request.method == "POST":
+        try:
+            cancelar_linea(linea.pk, request.POST.get("motivo"), request.user, request)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect("compras_oil:paw_detail", pk=compra.pk)
+        messages.success(request, "Ítem cancelado. Se conservó el historial y se actualizaron las cantidades.")
+        return redirect("compras_oil:paw_detail", pk=compra.pk)
+
+    bloqueo = motivo_bloqueo(linea, compra)
+    if bloqueo or _compra_bloqueada_por_operacion(compra):
+        messages.error(request, bloqueo or "La solicitud ya no está disponible para cambios en Compras.")
+        return redirect("compras_oil:paw_detail", pk=compra.pk)
+    return render(request, "compras_oil/cancelar_linea.html", {"compra": compra, "linea": linea})
+
+
 @require_POST
 @login_required
+@transaction.atomic
 def enviar_linea_finanzas(request, linea_id):
     if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
         messages.error(request, "No tienes permiso para enviar ítems a Finanzas.")
@@ -850,6 +899,8 @@ def enviar_linea_finanzas(request, linea_id):
 
     from finanzas.models import FinanceApproval, FinanceApprovalLine
 
+    solicitud_id = get_object_or_404(PurchaseLine, pk=linea_id).request_id
+    get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=solicitud_id)
     linea = get_object_or_404(
         PurchaseLine.objects.select_related("request", "proveedor"),
         pk=linea_id,
@@ -880,6 +931,7 @@ def enviar_linea_finanzas(request, linea_id):
 
 @require_POST
 @login_required
+@transaction.atomic
 def enviar_linea_gerencia(request, linea_id):
     if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
         messages.error(request, "No tienes permiso para enviar ítems a Gerencia.")
@@ -887,6 +939,8 @@ def enviar_linea_gerencia(request, linea_id):
 
     from aprobacion.models import PurchaseApproval, PurchaseApprovalLine
 
+    solicitud_id = get_object_or_404(PurchaseLine, pk=linea_id).request_id
+    get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=solicitud_id)
     linea = get_object_or_404(
         PurchaseLine.objects.select_related("request", "proveedor"),
         pk=linea_id,
@@ -927,6 +981,7 @@ def enviar_linea_gerencia(request, linea_id):
 
 @require_POST
 @login_required
+@transaction.atomic
 def enviar_finanzas(request, pk):
     if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
         messages.error(request, "No tienes permiso para enviar a Finanzas.")
@@ -934,6 +989,7 @@ def enviar_finanzas(request, pk):
 
     from finanzas.models import FinanceApproval, FinanceApprovalLine
 
+    get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=pk)
     compra = get_object_or_404(
         PurchaseRequest.objects.prefetch_related("lineas"),
         pk=pk
@@ -992,6 +1048,7 @@ def enviar_finanzas(request, pk):
 
 @require_POST
 @login_required
+@transaction.atomic
 def enviar_aprobacion(request, pk):
     if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
         messages.error(request, "No tienes permiso para enviar a Aprobación.")
@@ -1000,6 +1057,7 @@ def enviar_aprobacion(request, pk):
     from aprobacion.models import PurchaseApproval
     from aprobacion.admin import sync_purchase_approval_lines
 
+    get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=pk)
     compra = get_object_or_404(PurchaseRequest.objects.prefetch_related("lineas"), pk=pk)
 
     if _compra_bloqueada_por_operacion(compra):
@@ -1053,6 +1111,7 @@ def enviar_aprobacion(request, pk):
 
 @require_POST
 @login_required
+@transaction.atomic
 def enviar_linea_inventario(request, linea_id):
     """Envía a Inventario una sola línea, siempre que ya esté aprobada."""
     if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
@@ -1061,6 +1120,8 @@ def enviar_linea_inventario(request, linea_id):
 
     from inventario.models import InventoryReception, InventoryReceptionLine
 
+    solicitud_id = get_object_or_404(PurchaseLine, pk=linea_id).request_id
+    get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=solicitud_id)
     linea = get_object_or_404(
         PurchaseLine.objects.select_related("request", "proveedor"),
         pk=linea_id,
@@ -1102,6 +1163,11 @@ def enviar_linea_inventario(request, linea_id):
         },
     )
 
+    if not created and recepcion_linea.cantidad_esperada == 0 and recepcion_linea.cantidad_recibida == 0:
+        recepcion_linea.cantidad_esperada = cantidad
+        recepcion_linea.estado = "PENDIENTE"
+        recepcion_linea.save(update_fields=["cantidad_esperada", "estado"])
+        created = True
     if created:
         messages.success(
             request,
@@ -1118,6 +1184,7 @@ def enviar_linea_inventario(request, linea_id):
 
 @require_POST
 @login_required
+@transaction.atomic
 def enviar_inventario(request, pk):
     """Envía a Inventario todos los ítems que ya estén aprobados y aún no hayan sido enviados."""
     if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
@@ -1126,6 +1193,7 @@ def enviar_inventario(request, pk):
 
     from inventario.models import InventoryReception, InventoryReceptionLine
 
+    get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=pk)
     compra = get_object_or_404(
         PurchaseRequest.objects.prefetch_related("lineas"),
         pk=pk,
@@ -1153,7 +1221,7 @@ def enviar_inventario(request, pk):
     existentes = 0
     for ln in lineas_aprobadas:
         cantidad = Decimal(ln.cantidad_a_comprar or 0)
-        _, created = InventoryReceptionLine.objects.get_or_create(
+        recepcion_linea, created = InventoryReceptionLine.objects.get_or_create(
             recepcion=recepcion,
             purchase_line=ln,
             defaults={
@@ -1165,6 +1233,11 @@ def enviar_inventario(request, pk):
                 "estado": "PENDIENTE",
             },
         )
+        if not created and recepcion_linea.cantidad_esperada == 0 and recepcion_linea.cantidad_recibida == 0:
+            recepcion_linea.cantidad_esperada = cantidad
+            recepcion_linea.estado = "PENDIENTE"
+            recepcion_linea.save(update_fields=["cantidad_esperada", "estado"])
+            created = True
         if created:
             creadas += 1
         else:
