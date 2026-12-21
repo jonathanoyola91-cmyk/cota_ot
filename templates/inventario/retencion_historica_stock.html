@@ -1,0 +1,30 @@
+{% extends "dashboard/home.html" %}
+{% block page_title %}Conciliar conteo físico de reservas históricas{% endblock %}
+{% block content %}
+<div class="panel">
+    <h2>{{ stock.codigo }} · {{ stock.descripcion }}</h2>
+    <p>Bodega: <strong>{{ stock.get_empresa_display }}</strong> · Stock #{{ stock.pk }} · Catálogo {{ stock.catalogo }} / Ítem #{{ stock.catalogo_item_id }}</p>
+    <p style="margin:12px 0;padding:12px;background:#fffbeb;color:#92400e;border-radius:8px;">Utilice esta operación únicamente después de contar físicamente esta referencia en esta bodega. Se concilian todas las retenciones históricas pendientes de este stock, se conservan las reservas de otros procesos y se registra solo la diferencia real del conteo. No se crean entregas a PAW.</p>
+    <div class="cards" style="margin:16px 0;">
+        <div class="card"><small>Físico en el sistema</small><strong>{{ stock.cantidad_fisica }}</strong></div>
+        <div class="card"><small>Reservado total</small><strong>{{ stock.cantidad_reservada }}</strong></div>
+        <div class="card"><small>Retenido histórico</small><strong>{{ total_retenido }}</strong></div>
+        <div class="card"><small>Otras reservas (se conservan)</small><strong>{{ otras_reservas|default_if_none:"Por auditar" }}</strong></div>
+    </div>
+    <table><thead><tr><th>PAW</th><th>ID reserva</th><th>Descripción en compra</th><th>Cantidad retenida</th><th>Fecha de cierre PAW</th></tr></thead>
+    <tbody>{% for h in retenciones %}<tr><td><a href="{% url 'inventario:cierre_historico_detail' h.cierre.purchase_request_id %}">{{ h.cierre.purchase_request.paw_numero }}</a></td><td>{{ h.reserva_id }}</td><td>{{ h.reserva.purchase_line.descripcion|default:"Reserva de transición sin línea" }}</td><td>{{ h.cantidad_retenida }}</td><td>{{ h.cierre.creado_en|date:"d/m/Y H:i" }}</td></tr>
+    {% empty %}<tr><td colspan="5">No hay retenciones pendientes.</td></tr>{% endfor %}</tbody></table>
+    {% if bloqueo %}
+        <p style="color:#991b1b;padding:12px;background:#fef2f2;border-radius:8px;margin-top:16px;"><strong>No se permite conciliar:</strong> {{ bloqueo }}</p>
+    {% else %}
+        <form method="post" style="margin-top:16px;">{% csrf_token %}
+            <input type="hidden" name="huella" value="{{ huella }}">
+            <label>Existencia física realmente contada ({{ stock.unidad }})<br><input class="form-control" type="number" name="contado" min="0" max="99999999999.999" step="0.001" required placeholder="Ingrese el conteo físico total"></label>
+            <label>Justificación del reinventario<textarea class="form-control" name="motivo" required rows="3" placeholder="Indique acta/conteo, fecha y cualquier diferencia comprobada."></textarea></label>
+            <p><label><input type="checkbox" required name="confirmar" value="si"> Confirmo que se verificó la referencia exacta, la bodega y la cantidad física, y que las demás reservas deben conservarse.</label></p>
+            <button class="btn" type="submit" onclick="return confirm('¿Confirmar el conteo físico y conciliar las reservas históricas de este stock?')">Confirmar conteo y conciliar</button>
+        </form>
+    {% endif %}
+    <p style="margin-top:16px;"><a class="btn btn-secondary" href="{% url 'inventario:retenciones_historicas_lista' %}">Volver a reservas retenidas</a></p>
+</div>
+{% endblock %}

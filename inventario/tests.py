@@ -193,3 +193,173 @@ class CierreHistoricoTests(TestCase):
         InventoryReservation.objects.create(stock=self.stock, purchase_request=self.compra, purchase_line=self.linea, cantidad=1)
         self.assertEqual(self.panel()["listos_para_entrega"], [self.compra])
         self.verificar_stock(reservado=1)
+
+
+    def retener(self, cantidad=2, consumida=0):
+        self.stock.cantidad_reservada = Decimal(cantidad) - Decimal(consumida)
+        self.stock.save(update_fields=["cantidad_reservada"])
+        r = InventoryReservation.objects.create(stock=self.stock, purchase_request=self.compra,
+            purchase_line=self.linea, cantidad=cantidad, cantidad_consumida=consumida)
+        cierre = cerrar_historico(self.compra.pk, "Trabajo finalizado, pendiente de conteo", self.admin, retener_reservas=True)
+        return cierre, r
+
+    def test_27_cerrar_con_retencion_conserva_stock_y_sale_de_pendientes(self):
+        from .models import InventoryHistoricalReservationHold
+        cabecera, linea = self.entrega()
+        cierre, r = self.retener(cantidad=3, consumida=1)
+        h = InventoryHistoricalReservationHold.objects.get(cierre=cierre)
+        self.assertEqual(h.cantidad_retenida, 2)
+        self.assertEqual(h.reserva_id, r.pk)
+        self.assertIsNone(h.resuelto_en)
+        r.refresh_from_db()
+        self.assertEqual(r.estado, "ACTIVA")
+        self.assertEqual(r.cantidad, 3)
+        self.assertEqual(r.cantidad_consumida, 1)
+        self.assertFalse(self.panel()["entregas"])
+        self.assertFalse(self.panel()["por_conciliar"])
+        self.assertFalse(self.panel()["revisiones_pendientes"])
+        self.post(views.entrega_taller_detail, cabecera.pk, {f"cantidad_entregada_{linea.pk}": "2"})
+        linea.refresh_from_db()
+        self.assertEqual(linea.cantidad_entregada, 0)
+        self.verificar_stock(reservado=2)
+        self.assertEqual(self.stock.cantidad_disponible, 8)
+
+    def test_27_cierre_requiere_confirmacion_explicita(self):
+        self.stock.cantidad_reservada = 2
+        self.stock.save(update_fields=["cantidad_reservada"])
+        InventoryReservation.objects.create(stock=self.stock, purchase_request=self.compra, cantidad=2, es_transicion=True)
+        datos = {"accion": "cerrar_reteniendo", "motivo": "Archivo", "confirmar": "si"}
+        self.post(views.cierre_historico_detail, self.compra.pk, datos)
+        self.assertIsNone(cierre_activo(self.compra))
+        datos["confirmar_retencion"] = "si"
+        self.post(views.cierre_historico_detail, self.compra.pk, datos)
+        cierre = cierre_activo(self.compra)
+        self.assertIsNotNone(cierre)
+        self.assertEqual(cierre.retenciones.count(), 1)
+        self.verificar_stock(reservado=2)
+
+    def test_27_cierre_con_reserva_historica_solo_linea_y_transicion(self):
+        InventoryReservation.objects.create(stock=self.stock, purchase_line=self.linea, cantidad=2)
+        InventoryReservation.objects.create(stock=self.stock, purchase_request=self.compra, cantidad=3, es_transicion=True)
+        self.stock.cantidad_reservada = 5
+        self.stock.save(update_fields=["cantidad_reservada"])
+        cierre = cerrar_historico(self.compra.pk, "Archivo", self.admin, retener_reservas=True)
+        self.assertEqual(cierre.retenciones.count(), 2)
+        self.verificar_stock(reservado=5)
+
+    def test_27_cierre_con_reserva_requiere_admin_y_vinculo_coherente(self):
+        otra = PurchaseRequest.objects.create(paw_numero="OTRO")
+        InventoryReservation.objects.create(stock=self.stock, purchase_request=otra, purchase_line=self.linea, cantidad=2)
+        with self.assertRaises(ValueError):
+            cerrar_historico(self.compra.pk, "Archivo", self.normal, retener_reservas=True)
+        with self.assertRaisesMessage(ValueError, "solicitudes distintas"):
+            cerrar_historico(self.compra.pk, "Archivo", self.admin, retener_reservas=True)
+        self.assertIsNone(cierre_activo(self.compra))
+        self.verificar_stock()
+
+    def test_27_conteo_libera_solo_reserva_historica_y_ajusta_diferencia_real(self):
+        from .retenciones_historicas import preparar_conteo, conciliar_por_conteo
+        cierre, r = self.retener(cantidad=3, consumida=1)
+        otra = PurchaseRequest.objects.create(paw_numero="OTRO")
+        r_otra = InventoryReservation.objects.create(stock=self.stock, purchase_request=otra, cantidad=3)
+        self.stock.cantidad_reservada = 5
+        self.stock.save(update_fields=["cantidad_reservada"])
+        self.stock.refresh_from_db()
+        datos = preparar_conteo(self.stock)
+        self.assertEqual(datos["total_retenido"], 2)
+        self.assertEqual(datos["otras_reservas"], 3)
+        mov = conciliar_por_conteo(self.stock.pk, "7", "Acta de conteo", self.admin, huella=datos["huella"])
+        self.verificar_stock(fisico=7, reservado=3, movimientos=1)
+        self.assertEqual(mov.tipo, "AJUSTE_SALIDA")
+        self.assertEqual(mov.cantidad, -3)
+        h = cierre.retenciones.get()
+        self.assertEqual(h.resultado, "CONCILIADA")
+        self.assertEqual(h.movimiento_id, mov.pk)
+        self.assertIsNotNone(cierre_activo(self.compra))
+        r.refresh_from_db()
+        r_otra.refresh_from_db()
+        self.assertEqual(r.estado, "LIBERADA")
+        self.assertEqual(r.cantidad_consumida, 1)
+        self.assertEqual(r_otra.estado, "ACTIVA")
+        self.assertEqual(r_otra.cantidad, 3)
+        with self.assertRaises(ValueError):
+            conciliar_por_conteo(self.stock.pk, "7", "Duplicado", self.admin, huella=datos["huella"])
+        self.verificar_stock(fisico=7, reservado=3, movimientos=1)
+
+    def test_27_conteo_fisico_correcto_solo_libera_y_movimiento_cero(self):
+        from .retenciones_historicas import preparar_conteo, conciliar_por_conteo
+        cierre, r = self.retener()
+        self.stock.refresh_from_db()
+        preview = preparar_conteo(self.stock)
+        mov = conciliar_por_conteo(self.stock.pk, "10", "Acta de conteo", self.admin, huella=preview["huella"])
+        self.verificar_stock(movimientos=1)
+        self.assertEqual(mov.tipo, "LIBERACION")
+        self.assertEqual(mov.cantidad, 0)
+
+    def test_27_conteo_menor_a_otras_reservas_se_bloquea(self):
+        from .retenciones_historicas import preparar_conteo, conciliar_por_conteo
+        cierre, r = self.retener()
+        otra = PurchaseRequest.objects.create(paw_numero="OTRO")
+        InventoryReservation.objects.create(stock=self.stock, purchase_request=otra, cantidad=3)
+        self.stock.cantidad_reservada = 5
+        self.stock.save(update_fields=["cantidad_reservada"])
+        preview = preparar_conteo(self.stock)
+        with self.assertRaisesMessage(ValueError, "inferior a las reservas de otros procesos"):
+            conciliar_por_conteo(self.stock.pk, "2", "Acta conteo", self.admin, huella=preview["huella"])
+        self.assertIsNone(cierre.retenciones.get().resuelto_en)
+        self.verificar_stock(reservado=5)
+
+    def test_27_contador_inconsistente_y_huella_vencida_no_modifican(self):
+        from .retenciones_historicas import preparar_conteo, conciliar_por_conteo
+        cierre, r = self.retener()
+        self.stock.refresh_from_db()
+        preview = preparar_conteo(self.stock)
+        self.stock.cantidad_reservada = 1
+        self.stock.save(update_fields=["cantidad_reservada", "actualizado_en"])
+        with self.assertRaisesMessage(ValueError, "cambiaron"):
+            conciliar_por_conteo(self.stock.pk, "0", "Acta", self.admin, huella=preview["huella"])
+        preview = preparar_conteo(self.stock)
+        self.assertIn("no coincide", preview["bloqueo"])
+        with self.assertRaisesMessage(ValueError, "no coincide"):
+            conciliar_por_conteo(self.stock.pk, "0", "Acta", self.admin, huella=preview["huella"])
+        self.verificar_stock(reservado=1)
+
+    def test_27_reapertura_no_libera_ni_cambia_existencias(self):
+        cierre, r = self.retener()
+        reabrir_historico(self.compra.pk, "Reapertura validada", self.admin)
+        self.assertIsNone(cierre_activo(self.compra))
+        h = cierre.retenciones.get()
+        self.assertEqual(h.resultado, "REABIERTA")
+        r.refresh_from_db()
+        self.assertEqual(r.estado, "ACTIVA")
+        self.verificar_stock(reservado=2)
+        nuevo = cerrar_historico(self.compra.pk, "Archivo verificado", self.admin, retener_reservas=True)
+        self.assertEqual(nuevo.retenciones.count(), 1)
+
+    def test_27_conteo_cero_y_validacion_de_permiso(self):
+        from .retenciones_historicas import preparar_conteo, conciliar_por_conteo
+        cierre, r = self.retener()
+        self.stock.refresh_from_db()
+        preview = preparar_conteo(self.stock)
+        for invalido in ("", "-1", "NaN", "1.2345"):
+            with self.assertRaises(ValueError):
+                conciliar_por_conteo(self.stock.pk, invalido, "Acta", self.admin, huella=preview["huella"])
+        with self.assertRaises(ValueError):
+            conciliar_por_conteo(self.stock.pk, "0", "Acta", self.normal, huella=preview["huella"])
+        self.verificar_stock(reservado=2)
+        mov = conciliar_por_conteo(self.stock.pk, "0", "Conteo físico cero", self.admin, huella=preview["huella"])
+        self.assertEqual(mov.cantidad, -10)
+        self.verificar_stock(fisico=0, reservado=0, movimientos=1)
+
+    def test_27_conteo_via_formulario_exige_confirmacion(self):
+        from .retenciones_historicas import preparar_conteo
+        cierre, r = self.retener()
+        self.stock.refresh_from_db()
+        datos = {"huella": preparar_conteo(self.stock)["huella"], "contado": "10", "motivo": "Acta de conteo"}
+        self.post(views.retencion_historica_stock, self.stock.pk, datos)
+        self.assertIsNone(cierre.retenciones.get().resuelto_en)
+        self.verificar_stock(reservado=2)
+        datos["confirmar"] = "si"
+        self.post(views.retencion_historica_stock, self.stock.pk, datos)
+        self.assertEqual(cierre.retenciones.get().resultado, "CONCILIADA")
+        self.verificar_stock(movimientos=1)

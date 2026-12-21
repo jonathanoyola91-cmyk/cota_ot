@@ -278,9 +278,13 @@ def cierre_historico_detail(request, pk):
                 raise ValueError("Confirme que verificó el historial y las existencias.")
             accion = request.POST.get("accion")
             with transaction.atomic():
-                if accion == "cerrar":
-                    cierre = cerrar_historico(pk, request.POST.get("motivo"), request.user)
-                    descripcion = "Cierre documental de Inventario sin registrar recepción, entrega, reserva ni movimiento."
+                if accion in ("cerrar", "cerrar_reteniendo"):
+                    retener = accion == "cerrar_reteniendo"
+                    if retener and request.POST.get("confirmar_retencion") != "si":
+                        raise ValueError("Confirme que desea conservar las reservas inmovilizadas hasta el reinventario.")
+                    cierre = cerrar_historico(pk, request.POST.get("motivo"), request.user, retener_reservas=retener)
+                    descripcion = ("PAW archivado. Reservas históricas retenidas hasta el conteo físico; sin cambio de existencias, reservas ni disponible."
+                        if retener else "Cierre documental de Inventario sin registrar recepción, entrega, reserva ni movimiento.")
                 elif accion == "reabrir":
                     cierre = reabrir_historico(pk, request.POST.get("motivo"), request.user)
                     descripcion = "Reapertura documental de Inventario sin movimiento de existencias."
@@ -288,7 +292,7 @@ def cierre_historico_detail(request, pk):
                     raise ValueError("Acción desconocida.")
                 registrar_movimiento(
                     request=request, paw_numero=compra.paw_numero, modulo="INVENTARIO",
-                    accion="Cierre administrativo de Inventario" if accion == "cerrar" else "Reapertura administrativa de Inventario",
+                    accion="Cierre administrativo de Inventario" if accion in ("cerrar", "cerrar_reteniendo") else "Reapertura administrativa de Inventario",
                     descripcion=f'{descripcion} Justificación: {request.POST.get("motivo")}', objeto=cierre,
                 )
             messages.success(request, descripcion)
@@ -308,10 +312,57 @@ def cierre_historico_detail(request, pk):
     return render(request, "inventario/cierre_historico_detail.html", {
         "compra": compra, "estado_paw": estado_paw(compra),
         "finalizado": proceso_finalizado(compra), "cierre": cierre_activo(compra),
-        "historial": compra.cierres_inventario.order_by("-creado_en"),
+        "historial": compra.cierres_inventario.prefetch_related("retenciones__stock", "retenciones__resuelto_por").order_by("-creado_en"),
         "reservas": reservas_pendientes(compra).select_related("stock"),
         "filas": filas, "recepcion": recepcion, "entrega": entrega,
     })
+
+
+@login_required
+@inventario_required
+def retenciones_historicas_lista(request):
+    from .retenciones_historicas import pendientes, preparar_conteo
+    if not request.user.is_superuser:
+        messages.error(request, "Solo el administrador puede consultar el reinventario histórico.")
+        return redirect("inventario:dashboard")
+    qs = pendientes()
+    busqueda = (request.GET.get("q") or "").strip()
+    if busqueda:
+        qs = qs.filter(Q(stock__codigo__icontains=busqueda) | Q(cierre__purchase_request__paw_numero__iexact=busqueda))
+    stock_ids = qs.values_list("stock_id", flat=True).distinct()
+    # Una fila por stock/bodega, no por código textual ni por PAW. El conteo
+    # siempre incluye TODAS las retenciones pendientes del stock seleccionado.
+    stocks = InventoryStock.objects.filter(pk__in=stock_ids).order_by("empresa", "codigo", "pk")
+    from django.core.paginator import Paginator
+    pagina = Paginator(stocks, 30).get_page(request.GET.get("page"))
+    filas = [preparar_conteo(stock) for stock in pagina]
+    return render(request, "inventario/retenciones_historicas.html", {
+        "filas": filas, "q": busqueda, "pagina": pagina,
+    })
+
+
+@login_required
+@inventario_required
+def retencion_historica_stock(request, pk):
+    from .retenciones_historicas import preparar_conteo, conciliar_por_conteo
+    if not request.user.is_superuser:
+        messages.error(request, "Solo el administrador puede conciliar las reservas históricas.")
+        return redirect("inventario:dashboard")
+    stock = get_object_or_404(InventoryStock, pk=pk)
+    if request.method == "POST":
+        try:
+            if request.POST.get("confirmar") != "si":
+                raise ValueError("Confirme que el conteo fue realizado físicamente y que se verificaron las referencias.")
+            conciliar_por_conteo(
+                stock.pk, request.POST.get("contado"), request.POST.get("motivo"), request.user,
+                huella=request.POST.get("huella"),
+            )
+            messages.success(request, "Reinventario conciliado. Se aplicó únicamente la diferencia del conteo y se cerraron las reservas históricas. Los PAW se mantienen archivados.")
+            return redirect("inventario:retenciones_historicas_lista")
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect("inventario:retencion_historica_stock", pk=stock.pk)
+    return render(request, "inventario/retencion_historica_stock.html", preparar_conteo(stock))
 
 
 @login_required

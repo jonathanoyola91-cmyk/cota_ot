@@ -8,6 +8,7 @@
         <label>Número de PAW<br><input class="form-control" name="paw" value="{{ numero }}" placeholder="Ej.: 1157" required></label>
         <button class="btn" type="submit">Buscar PAW</button>
         <a class="btn btn-secondary" href="{% url 'inventario:cierres_historicos' %}">Ver archivados</a>
+        <a class="btn btn-secondary" href="{% url 'inventario:retenciones_historicas_lista' %}">Reservas retenidas para reinventario</a>
         <a class="btn btn-secondary" href="{% url 'inventario:dashboard' %}">Volver a Inventario</a>
     </form>
     <h3>{% if numero %}Resultados para PAW {{ numero }}{% else %}PAW archivados administrativamente{% endif %}</h3>

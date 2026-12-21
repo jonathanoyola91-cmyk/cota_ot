@@ -535,3 +535,43 @@ class InventoryAdministrativeClosure(models.Model):
                 name="inv_un_cierre_historico_activo",
             )
         ]
+
+
+class InventoryHistoricalReservationHold(models.Model):
+    """Reserva existente inmovilizada documentalmente hasta el conteo físico."""
+    class Resultado(models.TextChoices):
+        CONCILIADA = "CONCILIADA", "Conciliada por conteo físico"
+        REABIERTA = "REABIERTA", "Retornada al PAW por reapertura"
+
+    cierre = models.ForeignKey(
+        InventoryAdministrativeClosure, on_delete=models.PROTECT,
+        related_name="retenciones",
+    )
+    reserva = models.ForeignKey(
+        InventoryReservation, on_delete=models.PROTECT,
+        related_name="retenciones_historicas",
+    )
+    stock = models.ForeignKey(
+        InventoryStock, on_delete=models.PROTECT, related_name="retenciones_historicas",
+    )
+    cantidad_retenida = models.DecimalField(max_digits=14, decimal_places=3)
+    creado_en = models.DateTimeField(auto_now_add=True)
+    resuelto_en = models.DateTimeField(null=True, blank=True)
+    resuelto_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+        related_name="retenciones_historicas_resueltas", null=True, blank=True,
+    )
+    resultado = models.CharField(max_length=12, choices=Resultado.choices, blank=True)
+    motivo_resolucion = models.TextField(blank=True)
+    movimiento = models.ForeignKey(
+        InventoryMovement, on_delete=models.PROTECT,
+        related_name="retenciones_historicas_conciliadas", null=True, blank=True,
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["reserva"],
+                condition=models.Q(resuelto_en__isnull=True), name="inv_una_retencion_historica_activa"),
+            models.CheckConstraint(condition=models.Q(cantidad_retenida__gt=0),
+                name="inv_retencion_historica_positiva"),
+        ]

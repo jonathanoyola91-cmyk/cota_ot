@@ -1,0 +1,30 @@
+{% extends "dashboard/home.html" %}
+{% block page_title %}Reservas históricas para reinventario{% endblock %}
+{% block content %}
+<div class="panel">
+    <h2>Reservas retenidas para reinventario</h2>
+    <p>Los PAW asociados están archivados. Sus reservas siguen inmovilizadas; el cierre no las deja disponibles para otros procesos. Realice el conteo físico por bodega y referencia antes de conciliarlas.</p>
+    <form method="get" style="display:flex;gap:10px;align-items:end;margin:16px 0;flex-wrap:wrap;">
+        <label>P/N o PAW<br><input class="form-control" name="q" value="{{ q }}" placeholder="Buscar P/N o PAW"></label>
+        <button class="btn" type="submit">Buscar</button>
+        <a class="btn btn-secondary" href="{% url 'inventario:retenciones_historicas_lista' %}">Ver todos</a>
+        <a class="btn btn-secondary" href="{% url 'inventario:cierres_historicos' %}">PAW archivados</a>
+        <a class="btn btn-secondary" href="{% url 'inventario:dashboard' %}">Volver a Inventario</a>
+    </form>
+    <table><thead><tr><th>Stock / P/N</th><th>Bodega</th><th>PAW</th><th>Físico sistema</th><th>Reservado total</th><th>Retenido histórico</th><th>Otras reservas</th><th>Acción</th></tr></thead>
+    <tbody>{% for f in filas %}
+        <tr>
+            <td>#{{ f.stock.pk }} · {{ f.stock.codigo }}<br>{{ f.stock.descripcion }}</td>
+            <td>{{ f.stock.get_empresa_display }}</td>
+            <td>{% for h in f.retenciones %}<a href="{% url 'inventario:cierre_historico_detail' h.cierre.purchase_request_id %}">{{ h.cierre.purchase_request.paw_numero }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}</td>
+            <td>{{ f.stock.cantidad_fisica }}</td><td>{{ f.stock.cantidad_reservada }}</td><td>{{ f.total_retenido }}</td><td>{{ f.otras_reservas|default_if_none:"Por auditar" }}</td>
+            <td>{% if f.bloqueo %}<span style="color:#991b1b;">Requiere auditoría</span><br>{% endif %}<a class="btn" href="{% url 'inventario:retencion_historica_stock' f.stock.pk %}">Ver conteo</a></td>
+        </tr>
+        {% empty %}<tr><td colspan="8">No hay reservas retenidas pendientes de reinventario.</td></tr>{% endfor %}
+    </tbody></table>
+    <p style="margin-top:12px;">Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}.
+        {% if pagina.has_previous %}<a class="btn btn-secondary" href="?q={{ q|urlencode }}&amp;page={{ pagina.previous_page_number }}">Anterior</a>{% endif %}
+        {% if pagina.has_next %}<a class="btn btn-secondary" href="?q={{ q|urlencode }}&amp;page={{ pagina.next_page_number }}">Siguiente</a>{% endif %}
+    </p>
+</div>
+{% endblock %}

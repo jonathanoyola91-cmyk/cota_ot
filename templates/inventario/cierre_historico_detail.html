@@ -16,10 +16,10 @@
     <tbody>{% for f in filas %}<tr><td>{{ f.linea.codigo }}</td><td>{{ f.linea.descripcion }}</td><td>{{ f.linea.cantidad_requerida }}</td><td>{{ f.linea.cantidad_a_comprar }}</td><td>{{ f.recibida|default_if_none:"Sin registro" }}</td><td>{{ f.entregada|default_if_none:"Sin registro" }}</td><td>{{ f.reservada }}</td></tr>
     {% empty %}<tr><td colspan="7">No hay líneas de compra.</td></tr>{% endfor %}</tbody></table>
     {% if reservas %}
-        <h3 style="margin-top:16px;color:#991b1b;">Hay reservas activas: no se permite archivar</h3>
-        <p>Revise las reservas antes de cerrar. El sistema no las modifica automáticamente.</p>
-        <table><thead><tr><th>ID</th><th>P/N</th><th>Bodega</th><th>Cantidad original</th><th>Consumida</th></tr></thead>
-        <tbody>{% for r in reservas %}<tr><td>{{ r.pk }}</td><td>{{ r.stock.codigo }}</td><td>{{ r.stock.get_empresa_display }}</td><td>{{ r.cantidad }}</td><td>{{ r.cantidad_consumida }}</td></tr>{% endfor %}</tbody></table>
+        <h3 style="margin-top:16px;color:#92400e;">Reservas activas pendientes de reinventario</h3>
+        <p>{% if cierre %}El PAW está archivado. Las reservas retenidas se mantienen inmovilizadas hasta el conteo físico.{% else %}Si confirmó que la actividad terminó, puede archivar el PAW conservando sus reservas. No quedarán libres para otros PAW por el cierre.{% endif %}</p>
+        <table><thead><tr><th>ID</th><th>P/N y descripción de stock</th><th>Bodega</th><th>Cantidad original</th><th>Consumida</th><th>Físico actual del sistema</th><th>Reservado total</th></tr></thead>
+        <tbody>{% for r in reservas %}<tr><td>{{ r.pk }}</td><td>{{ r.stock.codigo }} · {{ r.stock.descripcion }}</td><td>{{ r.stock.get_empresa_display }}</td><td>{{ r.cantidad }}</td><td>{{ r.cantidad_consumida }}</td><td>{{ r.stock.cantidad_fisica }}</td><td>{{ r.stock.cantidad_reservada }}</td></tr>{% endfor %}</tbody></table>
     {% endif %}
     {% if cierre %}
         {% if not finalizado %}
@@ -30,7 +30,16 @@
                 <button class="btn" type="submit">Reabrir Inventario</button>
             </form>
         {% else %}<p>El PAW está cerrado o en facturación; la reapertura operativa no está permitida.</p>{% endif %}
-    {% elif not reservas %}
+    {% elif reservas %}
+        <form method="post" style="margin-top:20px;">{% csrf_token %}
+            <input type="hidden" name="accion" value="cerrar_reteniendo">
+            <label>Justificación del cierre<textarea class="form-control" name="motivo" required rows="3" placeholder="Ej.: trabajo histórico finalizado, salidas anteriores al flujo actual; reservas pendientes de reinventario."></textarea></label>
+            <p><label><input type="checkbox" name="confirmar" value="si" required> Confirmo que el PAW terminó y no tiene recepciones ni entregas físicas reales por atender.</label></p>
+            <p><label><input type="checkbox" name="confirmar_retencion" value="si" required> Confirmo que las reservas permanecerán inmovilizadas y no se liberarán hasta verificar el inventario físico.</label></p>
+            <button class="btn" type="submit">Cerrar PAW y retener reservas para reinventario</button>
+            <p style="color:#64748b;margin-top:8px;">No se ajusta el físico, el reservado, el disponible ni el Kardex en esta operación.</p>
+        </form>
+    {% else %}
         <form method="post" style="margin-top:20px;">{% csrf_token %}
             <input type="hidden" name="accion" value="cerrar">
             <label>Justificación del cierre<textarea class="form-control" name="motivo" required rows="3" placeholder="Explique por qué los pendientes son históricos y no requieren movimiento físico."></textarea></label>
@@ -42,6 +51,15 @@
     <h3 style="margin-top:20px;">Historial de cierres y reaperturas</h3>
     <table><thead><tr><th>Cierre</th><th>Usuario</th><th>Motivo</th><th>Reapertura</th><th>Usuario y motivo</th></tr></thead>
     <tbody>{% for h in historial %}<tr><td>{{ h.creado_en|date:"d/m/Y H:i" }}</td><td>{{ h.creado_por.get_username }}</td><td>{{ h.motivo }}</td><td>{{ h.reabierto_en|date:"d/m/Y H:i"|default:"Activo" }}</td><td>{{ h.reabierto_por.get_username }} {{ h.motivo_reapertura }}</td></tr>{% endfor %}</tbody></table>
+    {% for h in historial %}
+        {% if h.retenciones.all %}
+        <h3 style="margin-top:16px;">Retenciones del cierre {{ h.creado_en|date:"d/m/Y H:i" }}</h3>
+        <table><thead><tr><th>Reserva</th><th>P/N</th><th>Retenida</th><th>Estado</th><th>Resolución</th></tr></thead>
+        <tbody>{% for r in h.retenciones.all %}<tr><td>{{ r.reserva_id }}</td><td>{{ r.stock.codigo }} · {{ r.stock.get_empresa_display }}</td><td>{{ r.cantidad_retenida }}</td><td>{% if r.resuelto_en %}{{ r.get_resultado_display }}{% else %}Pendiente de conteo{% endif %}</td>
+        <td>{% if r.resuelto_en %}{{ r.resuelto_en|date:"d/m/Y H:i" }} · {{ r.resuelto_por.get_username }} · {{ r.motivo_resolucion }}{% else %}<a class="btn btn-secondary" href="{% url 'inventario:retencion_historica_stock' r.stock_id %}">Ver stock / conciliar después del conteo</a>{% endif %}</td></tr>{% endfor %}</tbody></table>
+        {% endif %}
+    {% endfor %}
     {% endif %}
+    <p style="margin-top:16px;"><a class="btn btn-secondary" href="{% url 'inventario:retenciones_historicas_lista' %}">Reservas históricas para reinventario</a></p>
 </div>
 {% endblock %}
