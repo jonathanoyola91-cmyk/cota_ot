@@ -11,7 +11,8 @@ from .models import InventoryReservation, WorkshopDelivery, WorkshopDeliveryLine
 def sincronizar_entrega_existente(compra_id):
     # Mismo orden que la revisión: solicitud, entrega y líneas.
     compra = PurchaseRequest.objects.select_for_update().get(pk=compra_id)
-    if compra.estado == "CERRADA" or compra.bom.workorder.paw.estado_operativo in ("FACTURADO", "RADICADO"):
+    from .cierre_historico import motivo_bloqueo
+    if motivo_bloqueo(compra):
         return 0, 0
     entrega = WorkshopDelivery.objects.select_for_update().filter(purchase_request=compra).first()
     if entrega is None:

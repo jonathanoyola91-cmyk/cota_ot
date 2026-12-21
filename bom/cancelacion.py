@@ -26,6 +26,9 @@ def cancelar_item(item_id, motivo, usuario, request=None):
     bom_id = BomItem.objects.values_list("bom_id", flat=True).get(pk=item_id)
     Bom.objects.select_for_update().get(pk=bom_id)
     compra = PurchaseRequest.objects.select_for_update().filter(bom_id=bom_id).first()
+    from inventario.cierre_historico import cierre_activo
+    if compra and cierre_activo(compra):
+        raise ValueError("Inventario archivó este PAW. Solicite reapertura antes de modificar el BOM.")
     item = BomItem.objects.select_for_update().get(pk=item_id)
     paw = item.bom.workorder.paw
     if item.cancelado_en:

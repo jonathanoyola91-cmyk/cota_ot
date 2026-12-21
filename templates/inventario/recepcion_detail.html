@@ -125,6 +125,10 @@
 <div class="panel">
     <h2>Recepción inventario · PAW {{ recepcion.purchase_request.paw_numero }}</h2>
     <p>{{ recepcion.purchase_request.paw_nombre }}</p>
+    {% if cierre_historico %}<div style="padding:12px;background:#f0fdf4;color:#166534;border-radius:8px;"><strong>Cerrado administrativamente.</strong> {{ cierre_historico.motivo }}</div>{% elif bloqueo %}<p style="color:#92400e;">{{ bloqueo }}</p>{% endif %}
+    {% if resumen.completa %}<p style="padding:10px;background:#eff6ff;color:#1e40af;">Recepción física completa: {{ resumen.listas }} / {{ resumen.total }} líneas. No es necesario volver a recibir.</p>{% endif %}
+    {% if resumen.sin_enviar %}<p style="color:#92400e;">{{ resumen.sin_enviar }} línea(s) aún sin enviar desde Compras; no pueden recibirse desde esta pantalla.</p>{% endif %}
+    {% if user.is_superuser and recepcion.purchase_request.origen == "PAW" %}<p style="margin:12px 0;"><a class="btn" href="{% url 'inventario:cierre_historico_detail' recepcion.purchase_request_id %}">Conciliar / cerrar PAW histórico</a></p>{% endif %}
 
     <div class="progress-wrap">
         <div id="recepcionProgressBar" class="progress-bar"></div>
@@ -160,16 +164,18 @@
                     <td>{{ linea.descripcion }}</td>
 
                     <td class="cantidad-esperada">
-                        {{ linea.cantidad_esperada|floatformat:0 }}
+                        {{ linea.esperada_real|floatformat:3 }}
+                        {% if linea.cantidad_esperada < linea.esperada_real %}<small>Enviada: {{ linea.cantidad_esperada|floatformat:3 }}. Diferencia por conciliar.</small>{% endif %}
                     </td>
 
                     <td>
                         <input
                             type="number"
                             name="cantidad_recibida_{{ linea.id }}"
-                            value="{{ linea.cantidad_recibida|default:0|floatformat:0 }}"
-                            min="0"
-                            step="1"
+                            value="{{ linea.cantidad_recibida|default:0|unlocalize }}"
+                            min="{{ linea.cantidad_recibida|unlocalize }}"
+                            step="0.001"
+                            {% if bloqueo or resumen.completa %}readonly{% endif %}
                             class="form-control input-recibida"
                         >
                     </td>
@@ -186,7 +192,7 @@
                     <td>
                         <span
                             class="estado-recepcion"
-                            data-esperada="{{ linea.cantidad_esperada|floatformat:0 }}"
+                            data-esperada="{{ linea.esperada_real|unlocalize }}"
                         >
                             PENDIENTE
                         </span>
@@ -201,7 +207,7 @@
                         >
                     </td>
                     <td>
-                        {% if linea.cantidad_transferible_bodega > 0 %}
+                        {% if not cierre_historico and linea.cantidad_transferible_bodega > 0 %}
                         <button type="button" class="btn-bodega"
                                 onclick="abrirTransferenciaBodega('{{ linea.id }}')">
                             Transferir
@@ -219,7 +225,7 @@
                         {% endif %}
                     </td>
                     <td>
-                        {% if linea.estado == "PENDIENTE" and linea.cantidad_recibida == 0 %}
+                        {% if not bloqueo and linea.estado == "PENDIENTE" and linea.cantidad_recibida == 0 %}
                         <button type="submit" class="btn btn-secondary"
                                 formaction="{% url 'inventario:recepcion_retirar_linea' recepcion.id linea.id %}"
                                 formmethod="post"
@@ -239,9 +245,9 @@
 
         <br>
 
-        <button class="btn" type="button" onclick="abrirConfirmacionRecepcion()">
+        {% if not bloqueo and not resumen.completa %}<button class="btn" type="button" onclick="abrirConfirmacionRecepcion()">
             Guardar recepción
-        </button>
+        </button>{% endif %}
 
         <div id="modalConfirmacionRecepcion" class="recepcion-modal">
             <div class="recepcion-modal-box">
@@ -269,7 +275,7 @@
     </form>
 
     {% for linea in lineas %}
-        {% if linea.cantidad_transferible_bodega > 0 %}
+        {% if not cierre_historico and linea.cantidad_transferible_bodega > 0 %}
         <div id="modalTransferenciaBodega{{ linea.id }}" class="recepcion-modal">
             <div class="recepcion-modal-box">
                 <div class="recepcion-modal-icon">↔</div>
@@ -382,7 +388,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }
 
     function actualizarProgreso() {
-        let totalEsperado = 0;
+        let totalEsperado = {{ resumen.total|unlocalize }};
         let totalRecibido = 0;
 
         document.querySelectorAll("tbody tr").forEach(row => {
@@ -394,8 +400,7 @@ document.addEventListener("DOMContentLoaded", function () {
             const esperada = parseFloat(badge.dataset.esperada || 0);
             const recibida = parseFloat(input.value || 0);
 
-            totalEsperado += esperada;
-            totalRecibido += Math.min(recibida, esperada);
+            if (esperada > 0 && recibida >= esperada) totalRecibido += 1;
         });
 
         let porcentaje = 0;

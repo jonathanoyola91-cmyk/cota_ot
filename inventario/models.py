@@ -507,3 +507,31 @@ class InventoryTransfer(models.Model):
     @property
     def numero(self):
         return f"TRF-{self.pk:06d}" if self.pk else "TRF-PENDIENTE"
+
+
+class InventoryAdministrativeClosure(models.Model):
+    """Archivo documental de un PAW anterior al flujo de inventario vigente."""
+    purchase_request = models.ForeignKey(
+        "compras_oil.PurchaseRequest", on_delete=models.PROTECT,
+        related_name="cierres_inventario",
+    )
+    motivo = models.TextField()
+    creado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+        related_name="cierres_historicos_inventario",
+    )
+    creado_en = models.DateTimeField(auto_now_add=True)
+    reabierto_en = models.DateTimeField(null=True, blank=True)
+    reabierto_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+        related_name="reaperturas_historicas_inventario", null=True, blank=True,
+    )
+    motivo_reapertura = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["purchase_request"], condition=models.Q(reabierto_en__isnull=True),
+                name="inv_un_cierre_historico_activo",
+            )
+        ]

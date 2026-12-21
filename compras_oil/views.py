@@ -189,7 +189,8 @@ def _get_entrega(compra):
 
 def _compra_bloqueada_por_operacion(compra):
     """Después de que Inventario toma la entrega, Compras queda solo lectura."""
-    if compra.estado == PurchaseRequest.Estado.CERRADA or revision_pendiente(compra):
+    from inventario.cierre_historico import cierre_activo
+    if cierre_activo(compra) or compra.estado == PurchaseRequest.Estado.CERRADA or revision_pendiente(compra):
         return True
 
     # La entrega física pertenece a Inventario. Desde su creación, Compras no
@@ -691,6 +692,9 @@ def paw_detail(request, pk):
         return redirect("compras_oil:dashboard")
 
     queryset = lineas_reales(compra).order_by("id")
+    from inventario.cierre_historico import cierre_activo
+    if cierre_activo(compra):
+        messages.info(request, "Inventario tiene un cierre administrativo para este PAW. Las compras quedan en consulta; los datos financieros no se modificaron.")
     compra_bloqueada = _compra_bloqueada_por_operacion(compra) or recepcion_completa(compra)
 
     if request.method == "POST":
@@ -1257,66 +1261,9 @@ def enviar_inventario(request, pk):
 @require_POST
 @login_required
 def generar_entrega(request, pk):
-    if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
-        messages.error(request, "No tienes permiso para generar entregas.")
-        return redirect("/")
-
-    from inventario.models import WorkshopDelivery, WorkshopDeliveryLine
-
-    compra = get_object_or_404(PurchaseRequest.objects.prefetch_related("lineas"), pk=pk)
-
-    if _compra_bloqueada_por_operacion(compra):
-        messages.error(request, "No puedes modificar esta compra: Inventario ya tomó la entrega o el proceso fue cerrado.")
-        return redirect("compras_oil:paw_detail", pk=compra.pk)
-
-    if not _recepcion_completa(compra):
-        messages.error(request, "Primero debes completar la recepción del material.")
-        return redirect("compras_oil:paw_detail", pk=compra.pk)
-
-    destino = (request.POST.get("destino") or "").upper().strip()
-    destinos_validos = {"TALLER", "CAMPO", "INVENTARIO"}
-    if destino not in destinos_validos:
-        messages.error(request, "Selecciona un destino válido para la entrega.")
-        return redirect("compras_oil:paw_detail", pk=compra.pk)
-
-    paw = _get_paw_from_compra(compra)
-    if destino == "TALLER" and paw and not getattr(paw, "aplica_taller", False):
-        messages.error(request, "Este PAW no tiene habilitado el alcance Taller.")
-        return redirect("compras_oil:paw_detail", pk=compra.pk)
-    if destino == "CAMPO" and paw and not getattr(paw, "aplica_campo", False):
-        messages.error(request, "Este PAW no tiene habilitado el alcance Campo.")
-        return redirect("compras_oil:paw_detail", pk=compra.pk)
-
-    entrega, created = WorkshopDelivery.objects.get_or_create(
-        purchase_request=compra,
-        defaults={"creado_por": request.user, "destino": destino},
-    )
-
-    if not created and getattr(entrega, "destino", destino) != destino:
-        if any(Decimal(x.cantidad_entregada or 0) > 0 for x in entrega.lineas.all()):
-            messages.error(request, "No puedes cambiar el destino porque la entrega ya tiene cantidades registradas.")
-            return redirect("compras_oil:paw_detail", pk=compra.pk)
-        entrega.destino = destino
-        entrega.save(update_fields=["destino", "actualizado_en"])
-
-    creadas = 0
-    for ln in compra.lineas.filter(cantidad_a_comprar__gt=0):
-        cantidad = Decimal(ln.cantidad_a_comprar or 0)
-        _, created_line = WorkshopDeliveryLine.objects.get_or_create(
-            delivery=entrega,
-            purchase_line=ln,
-            defaults={
-                "codigo": ln.codigo or "",
-                "descripcion": ln.descripcion or "",
-                "unidad": ln.unidad or "",
-                "cantidad_requerida": cantidad,
-            },
-        )
-        if created_line:
-            creadas += 1
-
-    messages.success(request, f"Entrega a {entrega.get_destino_display()} generada. Líneas nuevas: {creadas}.")
-    return redirect("inventario:entrega_taller_detail", pk=entrega.pk)
+    """Compatibilidad con el enlace antiguo: una sola lógica de entrega física."""
+    from inventario.views import generar_entrega as generar_entrega_inventario
+    return generar_entrega_inventario(request, pk)
 
 
 # Alias temporal para enlaces antiguos.

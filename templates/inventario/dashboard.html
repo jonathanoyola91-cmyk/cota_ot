@@ -23,6 +23,27 @@
     </div>
 </div>
 
+{% if user.is_superuser %}
+<div class="panel" style="margin-bottom:20px;">
+    <h3>Cierre administrativo de PAW históricos</h3>
+    <p>Archive registros anteriores al flujo actual, previa verificación, sin crear movimientos de inventario.</p>
+    <a class="btn" href="{% url 'inventario:cierres_historicos' %}">Buscar PAW / ver archivados</a>
+</div>
+{% endif %}
+{% if por_conciliar %}
+<div class="panel" style="margin-bottom:20px;">
+    <h3>Registros por conciliar</h3>
+    <p>No son entregas listas para descontar existencias. Verifique si existe una obligación real o corresponde a un registro histórico.</p>
+    <table><thead><tr><th>PAW</th><th>Nombre</th><th>Motivo</th><th>Acción</th></tr></thead><tbody>
+        {% for fila in por_conciliar %}
+        <tr><td>{{ fila.compra.paw_numero }}</td><td>{{ fila.compra.paw_nombre }}</td><td>{{ fila.motivos|join:"; " }}</td>
+        <td>{% if user.is_superuser %}<a class="btn" href="{% url 'inventario:cierre_historico_detail' fila.compra.pk %}">Conciliar / cerrar</a>{% else %}Solicitar revisión al administrador{% endif %}
+        {% if fila.compra.entrega_taller %}<a class="btn btn-secondary" href="{% url 'inventario:entrega_taller_detail' fila.compra.entrega_taller.pk %}">Ver entrega</a>{% endif %}</td></tr>
+        {% endfor %}
+    </tbody></table>
+</div>
+{% endif %}
+
 <div class="cards">
     <div class="card"><small>BOM por revisar</small><strong>{{ total_revisiones_pendientes }}</strong></div>
     <div class="card"><small>Listos para entregar</small><strong>{{ total_listos_para_entrega }}</strong></div>
@@ -111,7 +132,7 @@
             <tr>
                 <td><strong>{{ r.purchase_request.paw_numero }}</strong></td>
                 <td>{{ r.purchase_request.paw_nombre }}</td>
-                <td>{{ r.lineas.count }}</td>
+                <td>{{ r.total_lineas }}</td>
                 <td>{{ r.actualizado_en|date:"d/m/Y H:i" }}</td>
                 <td>
                     <div style="font-size:12px;font-weight:700;margin-bottom:5px;">
@@ -124,6 +145,7 @@
 
                     <div style="font-size:11px;color:#64748b;margin-top:4px;">
                         {{ r.porcentaje }}%
+                        {% if r.sin_enviar %} · {{ r.sin_enviar }} sin enviar desde Compras{% endif %}
                     </div>
                 </td>
                 <td>
@@ -141,6 +163,18 @@
 
 <br>
 
+<div class="panel">
+    <details>
+        <summary><strong>Recepciones completas ({{ total_recepciones_completas }})</strong></summary>
+        <table><thead><tr><th>PAW</th><th>Nombre</th><th>Líneas recibidas</th><th>Acción</th></tr></thead>
+        <tbody>{% for r in recepciones_completas %}
+        <tr><td>{{ r.purchase_request.paw_numero }}</td><td>{{ r.purchase_request.paw_nombre }}</td><td>{{ r.lineas_listas }} / {{ r.total_lineas }}</td>
+        <td><a class="btn btn-secondary" href="{% url 'inventario:recepcion_detail' r.pk %}">Consultar</a>
+        {% if user.is_superuser and r.purchase_request.origen == "PAW" %}<a class="btn" href="{% url 'inventario:cierre_historico_detail' r.purchase_request_id %}">Conciliar</a>{% endif %}</td></tr>
+        {% empty %}<tr><td colspan="4">No hay recepciones completas.</td></tr>{% endfor %}</tbody></table>
+    </details>
+</div>
+<br>
 <div class="panel">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <div>
@@ -237,7 +271,9 @@
                 <td>{{ e.lineas_completas }} / {{ e.total_lineas }}</td>
                 <td>{{ e.get_destino_display }}</td>
                 <td>
-                    {% if e.destino_codigo == "TALLER" %}
+                    {% if e.tiene_cancelaciones %}
+                        <span class="badge">Cierre administrativo de pendientes</span>
+                    {% elif e.destino_codigo == "TALLER" %}
                         <span class="badge">✓ Entrega completa</span>
                     {% elif e.destino_codigo == "CAMPO" %}
                         <span class="badge">✓ Salida a Campo</span>

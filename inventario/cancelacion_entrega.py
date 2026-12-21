@@ -9,18 +9,21 @@ from .models import WorkshopDelivery, WorkshopDeliveryLine, InventoryReservation
 
 @transaction.atomic
 def cancelar_pendiente(compra_id, entrega_id, linea_id, motivo, usuario):
+    if not usuario.is_superuser:
+        raise ValueError("Solo el administrador puede cerrar pendientes.")
     motivo = (motivo or "").strip()
     if not motivo:
         raise ValueError("Escriba el motivo de la cancelación.")
     compra = PurchaseRequest.objects.select_for_update().get(pk=compra_id)
-    if compra.estado == "CERRADA" or compra.bom.workorder.paw.estado_operativo in ("FACTURADO", "RADICADO"):
-        raise ValueError("No se puede cancelar el pendiente de un PAW cerrado o facturado.")
+    from .cierre_historico import cierre_activo
+    if cierre_activo(compra):
+        raise ValueError("Este PAW ya está archivado administrativamente.")
     entrega = get_object_or_404(WorkshopDelivery.objects.select_for_update(), pk=entrega_id, purchase_request=compra)
     linea = get_object_or_404(WorkshopDeliveryLine.objects.select_for_update(), pk=linea_id, delivery=entrega)
     # Serializa con sincronización y revisión del mismo requerimiento.
     compra.lineas.select_for_update().get(pk=linea.purchase_line_id)
     reservas = InventoryReservation.objects.select_for_update().filter(
-        purchase_line_id=linea.purchase_line_id, purchase_request=compra,
+        purchase_line_id=linea.purchase_line_id,
         estado=InventoryReservation.Estado.ACTIVA,
     )
     if any(Decimal(r.cantidad or 0) > Decimal(r.cantidad_consumida or 0) for r in reservas):

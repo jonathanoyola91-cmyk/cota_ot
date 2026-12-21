@@ -1,0 +1,47 @@
+{% extends "dashboard/home.html" %}
+{% block page_title %}Conciliación histórica · PAW {{ compra.paw_numero }}{% endblock %}
+{% block content %}
+<div class="panel">
+    <h2>PAW {{ compra.paw_numero }} · {{ compra.paw_nombre }}</h2>
+    <p>Estado operativo: <strong>{{ estado_paw|default:"Sin vínculo operativo" }}</strong> · Compras: <strong>{{ compra.get_estado_display }}</strong></p>
+    <p style="margin:12px 0;padding:12px;background:#eff6ff;color:#1e40af;border-radius:8px;">El cierre administrativo archiva los pendientes de Inventario sin cambiar cantidades recibidas, entregadas, reservas, Kardex ni estado del PAW. No equivale a una entrega física ni cierra facturas o pagos.</p>
+    {% if cierre %}<p style="background:#f0fdf4;padding:12px;color:#166534;border-radius:8px;"><strong>Archivado administrativamente</strong> · {{ cierre.creado_en|date:"d/m/Y H:i" }} · {{ cierre.creado_por.get_username }}<br>{{ cierre.motivo }}</p>{% endif %}
+    <div style="margin:14px 0;display:flex;gap:8px;flex-wrap:wrap;">
+        {% if recepcion %}<a class="btn btn-secondary" href="{% url 'inventario:recepcion_detail' recepcion.pk %}">Ver recepción</a>{% endif %}
+        {% if entrega %}<a class="btn btn-secondary" href="{% url 'inventario:entrega_taller_detail' entrega.pk %}">Ver entrega</a>{% endif %}
+        <a class="btn btn-secondary" href="{% url 'inventario:cierres_historicos' %}">Buscar otra PAW</a>
+        <a class="btn btn-secondary" href="{% url 'inventario:dashboard' %}">Volver</a>
+    </div>
+    <table><thead><tr><th>P/N</th><th>Descripción</th><th>Requerida</th><th>A comprar</th><th>Recibida</th><th>Entregada</th><th>Reserva pendiente vinculada</th></tr></thead>
+    <tbody>{% for f in filas %}<tr><td>{{ f.linea.codigo }}</td><td>{{ f.linea.descripcion }}</td><td>{{ f.linea.cantidad_requerida }}</td><td>{{ f.linea.cantidad_a_comprar }}</td><td>{{ f.recibida|default_if_none:"Sin registro" }}</td><td>{{ f.entregada|default_if_none:"Sin registro" }}</td><td>{{ f.reservada }}</td></tr>
+    {% empty %}<tr><td colspan="7">No hay líneas de compra.</td></tr>{% endfor %}</tbody></table>
+    {% if reservas %}
+        <h3 style="margin-top:16px;color:#991b1b;">Hay reservas activas: no se permite archivar</h3>
+        <p>Revise las reservas antes de cerrar. El sistema no las modifica automáticamente.</p>
+        <table><thead><tr><th>ID</th><th>P/N</th><th>Bodega</th><th>Cantidad original</th><th>Consumida</th></tr></thead>
+        <tbody>{% for r in reservas %}<tr><td>{{ r.pk }}</td><td>{{ r.stock.codigo }}</td><td>{{ r.stock.get_empresa_display }}</td><td>{{ r.cantidad }}</td><td>{{ r.cantidad_consumida }}</td></tr>{% endfor %}</tbody></table>
+    {% endif %}
+    {% if cierre %}
+        {% if not finalizado %}
+            <form method="post" style="margin-top:20px;">{% csrf_token %}
+                <input type="hidden" name="accion" value="reabrir">
+                <label>Justificación de reapertura<textarea class="form-control" name="motivo" rows="3" required></textarea></label>
+                <p><label><input type="checkbox" name="confirmar" value="si" required> Confirmo que revisé el historial y las existencias antes de reactivar los pendientes.</label></p>
+                <button class="btn" type="submit">Reabrir Inventario</button>
+            </form>
+        {% else %}<p>El PAW está cerrado o en facturación; la reapertura operativa no está permitida.</p>{% endif %}
+    {% elif not reservas %}
+        <form method="post" style="margin-top:20px;">{% csrf_token %}
+            <input type="hidden" name="accion" value="cerrar">
+            <label>Justificación del cierre<textarea class="form-control" name="motivo" required rows="3" placeholder="Explique por qué los pendientes son históricos y no requieren movimiento físico."></textarea></label>
+            <p><label><input type="checkbox" name="confirmar" value="si" required> Confirmo que el PAW no requiere nuevas entradas ni salidas físicas y que estos pendientes corresponden al historial.</label></p>
+            <button class="btn" type="submit">Confirmar cierre administrativo sin movimiento</button>
+        </form>
+    {% endif %}
+    {% if historial %}
+    <h3 style="margin-top:20px;">Historial de cierres y reaperturas</h3>
+    <table><thead><tr><th>Cierre</th><th>Usuario</th><th>Motivo</th><th>Reapertura</th><th>Usuario y motivo</th></tr></thead>
+    <tbody>{% for h in historial %}<tr><td>{{ h.creado_en|date:"d/m/Y H:i" }}</td><td>{{ h.creado_por.get_username }}</td><td>{{ h.motivo }}</td><td>{{ h.reabierto_en|date:"d/m/Y H:i"|default:"Activo" }}</td><td>{{ h.reabierto_por.get_username }} {{ h.motivo_reapertura }}</td></tr>{% endfor %}</tbody></table>
+    {% endif %}
+</div>
+{% endblock %}

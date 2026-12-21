@@ -26,6 +26,13 @@ from .models import (
     InventoryStock, InventoryMovement,
 )
 from auditoria.utils import registrar_movimiento
+from .cierre_historico import (
+    ESTADOS_FINALES, ESTADOS_AVANZADOS, cierre_activo, ids_cerrados,
+    motivo_bloqueo, proceso_finalizado, reservas_pendientes, reserva_por_linea,
+    materiales_entregables, estado_paw,
+)
+from compras_oil.flujo import resumen_recepcion
+
 
 
 def inventario_required(view_func):
@@ -57,53 +64,38 @@ def inventario_dashboard(request):
     # ======================================================
     # RECEPCIONES: solo pendientes o parciales
     # ======================================================
+    archivadas = ids_cerrados()
+    por_conciliar = {}
+
+    def conciliar(compra, motivo):
+        fila = por_conciliar.setdefault(compra.pk, {"compra": compra, "motivos": []})
+        if motivo not in fila["motivos"]:
+            fila["motivos"].append(motivo)
+
     recepciones_qs = (
-        InventoryReception.objects
-        .select_related("purchase_request", "creado_por")
-        .prefetch_related("lineas__purchase_line")
+        InventoryReception.objects.exclude(purchase_request_id__in=archivadas)
+        .select_related("purchase_request", "purchase_request__bom__workorder__paw", "creado_por")
         .order_by("-actualizado_en")
     )
-
     recepciones_pendientes = []
     recepciones_completas = []
-
     for r in recepciones_qs:
-        # Solo cuentan como obligación de recepción las líneas que realmente
-        # quedaron con cantidad a comprar/recibir mayor que cero. Las líneas
-        # históricas en 0 se conservan para trazabilidad, pero no bloquean el flujo.
-        lineas = [
-            linea for linea in r.lineas.all()
-            if Decimal(linea.cantidad_esperada or 0) > 0
-            and Decimal(getattr(linea.purchase_line, "cantidad_a_comprar", 0) or 0) > 0
-        ]
-        total = r.purchase_request.lineas.filter(cantidad_requerida__gt=0, cantidad_a_comprar__gt=0).count()
-        listas = 0
-        parciales = 0
-
-        for linea in lineas:
-            esperada = max(Decimal(linea.cantidad_esperada or 0),
-                           Decimal(linea.purchase_line.cantidad_a_comprar or 0))
-            recibida = Decimal(linea.cantidad_recibida or 0)
-
-            if esperada > 0 and recibida >= esperada:
-                listas += 1
-            elif recibida > 0:
-                parciales += 1
-
-        r.total_lineas = total
-        r.lineas_listas = listas
-        r.lineas_parciales = parciales
-        r.recepcion_completa = total > 0 and _material_comprado_completamente_recibido(r.purchase_request)
-
-        if total > 0:
-            r.porcentaje = round((listas / total) * 100)
-        else:
-            r.porcentaje = 0
-
-        if not total:
-            continue  # encabezado histórico sin ítems reales
+        compra = r.purchase_request
+        resumen = resumen_recepcion(compra)
+        r.total_lineas = resumen["total"]
+        r.lineas_listas = resumen["listas"]
+        r.lineas_parciales = resumen["parciales"]
+        r.sin_enviar = resumen["sin_enviar"]
+        r.recepcion_completa = resumen["completa"]
+        r.porcentaje = round(100 * r.lineas_listas / r.total_lineas) if r.total_lineas else 0
+        if not r.total_lineas:
+            continue
         if r.recepcion_completa:
             recepciones_completas.append(r)
+            if compra.origen == "PAW" and not _material_comprado_completamente_recibido(compra):
+                conciliar(compra, "Recepción física completa; revisar bandera o delta del BOM")
+        elif compra.origen == "PAW" and proceso_finalizado(compra):
+            conciliar(compra, "Recepción incompleta en PAW cerrado o en facturación")
         else:
             recepciones_pendientes.append(r)
 
@@ -111,8 +103,8 @@ def inventario_dashboard(request):
     # ENTREGAS: separar taller activo vs historial
     # ======================================================
     entregas_qs = (
-        WorkshopDelivery.objects
-        .select_related("purchase_request", "creado_por")
+        WorkshopDelivery.objects.exclude(purchase_request_id__in=archivadas)
+        .select_related("purchase_request", "purchase_request__bom__workorder__paw", "creado_por")
         .prefetch_related("lineas")
         .order_by("-actualizado_en")
     )
@@ -138,6 +130,7 @@ def inventario_dashboard(request):
             if requerida <= 0 or entregada >= requerida:
                 lineas_completas += 1
 
+        entrega.tiene_cancelaciones = any(linea.cantidad_cancelada > 0 for linea in lineas)
         entrega.total_lineas = total_lineas
         entrega.lineas_completas = lineas_completas
         entrega.entrega_completa = (
@@ -158,17 +151,15 @@ def inventario_dashboard(request):
         destino = str(getattr(entrega, "destino", "TALLER") or "TALLER").upper()
         entrega.destino_codigo = destino
 
-        # TALLER:
-        # - pendiente/parcial permanece en el bloque operativo.
-        # - completa pasa a historial.
-        #
-        # CAMPO / INVENTARIO (cliente):
-        # - se consideran salida de Inventario y se muestran en historial,
-        #   porque Inventario ya no tiene una entrega a Taller que gestionar.
-        if destino == "TALLER" and not entrega.entrega_completa:
-            entregas_taller_pendientes.append(entrega)
-        else:
+        # Pendientes físicos de cualquier destino. No etiquetar históricos como entregados.
+        if entrega.entrega_completa:
             historial_entregas.append(entrega)
+        elif proceso_finalizado(entrega.purchase_request):
+            conciliar(entrega.purchase_request, "Entrega incompleta de PAW cerrado o en facturación")
+        elif not reservas_pendientes(entrega.purchase_request).exists():
+            conciliar(entrega.purchase_request, "Entrega pendiente sin reserva activa")
+        else:
+            entregas_taller_pendientes.append(entrega)
 
     # ======================================================
     # BOM / SOLICITUDES PENDIENTES DE REVISIÓN DE INVENTARIO
@@ -197,7 +188,8 @@ def inventario_dashboard(request):
             | Q(lineas__cantidad_requerida__gt=F("lineas__cantidad_revisada_inventario"))
         )
         .exclude(estado="CERRADA")
-        .exclude(bom__workorder__paw__estado_operativo__in=["FACTURADO", "RADICADO"])
+        .exclude(pk__in=archivadas)
+        .exclude(bom__workorder__paw__estado_operativo__in=ESTADOS_FINALES)
         .select_related("bom", "bom__workorder", "creado_por")
         .annotate(
             total_lineas_bom=Count(
@@ -216,7 +208,8 @@ def inventario_dashboard(request):
         PurchaseRequest.objects
         .filter(inventario_revisado_en__isnull=False, origen=PurchaseRequest.Origen.PAW)
         .exclude(estado="CERRADA")
-        .exclude(bom__workorder__paw__estado_operativo__in=["FACTURADO", "RADICADO"])
+        .exclude(pk__in=archivadas)
+        .exclude(bom__workorder__paw__estado_operativo__in=ESTADOS_FINALES)
         .select_related("bom", "bom__workorder")
         .prefetch_related("lineas", "recepcion_inventario__lineas")
         .order_by("actualizado_en")
@@ -229,9 +222,13 @@ def inventario_dashboard(request):
         except Exception:
             pass
         if compra.lineas.filter(cantidad_requerida__gt=0).exists() and _material_comprado_completamente_recibido(compra):
-            listos_para_entrega.append(compra)
+            if materiales_entregables(compra):
+                listos_para_entrega.append(compra)
+            else:
+                conciliar(compra, "Material recibido/revisado sin reserva disponible para generar entrega")
 
     return render(request, "inventario/dashboard.html", {
+        "por_conciliar": list(por_conciliar.values()),
         "revisiones_pendientes": revisiones_pendientes,
         "total_revisiones_pendientes": revisiones_pendientes.count(),
         "listos_para_entrega": listos_para_entrega,
@@ -246,16 +243,76 @@ def inventario_dashboard(request):
         "total_entregas": len(entregas_taller_pendientes),
         "total_historial_entregas": len(historial_entregas),
 
-        "lineas_pendientes": InventoryReceptionLine.objects.filter(
-            estado="PENDIENTE", cantidad_esperada__gt=0, purchase_line__cantidad_a_comprar__gt=0
-        ).count(),
-        "lineas_parciales": InventoryReceptionLine.objects.filter(
-            estado="PARCIAL", cantidad_esperada__gt=0, purchase_line__cantidad_a_comprar__gt=0
-        ).count(),
-        "lineas_listas": InventoryReceptionLine.objects.filter(
-            estado="LISTO", cantidad_esperada__gt=0, purchase_line__cantidad_a_comprar__gt=0
-        ).count(),
+        "lineas_pendientes": sum(r.total_lineas - r.lineas_listas - r.lineas_parciales for r in recepciones_pendientes),
+        "lineas_parciales": sum(r.lineas_parciales for r in recepciones_pendientes),
+        "lineas_listas": sum(r.lineas_listas for r in recepciones_pendientes + recepciones_completas),
     })
+
+@login_required
+@inventario_required
+def cierres_historicos(request):
+    from compras_oil.models import PurchaseRequest
+    if not request.user.is_superuser:
+        messages.error(request, "Solo el administrador puede gestionar cierres históricos.")
+        return redirect("inventario:dashboard")
+    numero = (request.GET.get("paw") or "").strip()
+    compras = PurchaseRequest.objects.filter(origen="PAW")
+    resultados = compras.filter(paw_numero__iexact=numero) if numero else compras.filter(pk__in=ids_cerrados())
+    return render(request, "inventario/cierres_historicos.html", {
+        "numero": numero, "resultados": resultados.order_by("-actualizado_en"),
+    })
+
+
+@login_required
+@inventario_required
+def cierre_historico_detail(request, pk):
+    from compras_oil.models import PurchaseRequest
+    from .cierre_historico import cerrar_historico, reabrir_historico
+    if not request.user.is_superuser:
+        messages.error(request, "Solo el administrador puede gestionar cierres históricos.")
+        return redirect("inventario:dashboard")
+    compra = get_object_or_404(PurchaseRequest.objects.filter(origen="PAW"), pk=pk)
+    if request.method == "POST":
+        try:
+            if request.POST.get("confirmar") != "si":
+                raise ValueError("Confirme que verificó el historial y las existencias.")
+            accion = request.POST.get("accion")
+            with transaction.atomic():
+                if accion == "cerrar":
+                    cierre = cerrar_historico(pk, request.POST.get("motivo"), request.user)
+                    descripcion = "Cierre documental de Inventario sin registrar recepción, entrega, reserva ni movimiento."
+                elif accion == "reabrir":
+                    cierre = reabrir_historico(pk, request.POST.get("motivo"), request.user)
+                    descripcion = "Reapertura documental de Inventario sin movimiento de existencias."
+                else:
+                    raise ValueError("Acción desconocida.")
+                registrar_movimiento(
+                    request=request, paw_numero=compra.paw_numero, modulo="INVENTARIO",
+                    accion="Cierre administrativo de Inventario" if accion == "cerrar" else "Reapertura administrativa de Inventario",
+                    descripcion=f'{descripcion} Justificación: {request.POST.get("motivo")}', objeto=cierre,
+                )
+            messages.success(request, descripcion)
+        except ValueError as exc:
+            messages.error(request, str(exc))
+        return redirect("inventario:cierre_historico_detail", pk=pk)
+    entrega = WorkshopDelivery.objects.filter(purchase_request=compra).first()
+    recepcion = InventoryReception.objects.filter(purchase_request=compra).first()
+    saldos = reserva_por_linea(compra)
+    filas = []
+    for linea in compra.lineas.all():
+        r = InventoryReceptionLine.objects.filter(purchase_line=linea).first()
+        e = entrega.lineas.filter(purchase_line=linea).first() if entrega else None
+        filas.append({"linea": linea, "recibida": r.cantidad_recibida if r else None,
+                      "entregada": e.cantidad_entregada if e else None,
+                      "reservada": saldos[linea.pk]})
+    return render(request, "inventario/cierre_historico_detail.html", {
+        "compra": compra, "estado_paw": estado_paw(compra),
+        "finalizado": proceso_finalizado(compra), "cierre": cierre_activo(compra),
+        "historial": compra.cierres_inventario.order_by("-creado_en"),
+        "reservas": reservas_pendientes(compra).select_related("stock"),
+        "filas": filas, "recepcion": recepcion, "entrega": entrega,
+    })
+
 
 @login_required
 @inventario_required
@@ -271,8 +328,9 @@ def revision_bom_detail(request, pk):
         PurchaseRequest.objects.select_related("bom", "bom__workorder", "creado_por")
         .prefetch_related("lineas__bom_item"), pk=pk,
     )
-    if compra.estado == "CERRADA" or (compra.bom_id and compra.bom.workorder.paw.estado_operativo in {"EN_FACTURACION", "FACTURADO", "RADICADO"}):
-        messages.error(request, "No se puede revisar un PAW cerrado o en facturación.")
+    bloqueo = motivo_bloqueo(compra)
+    if bloqueo:
+        messages.error(request, bloqueo)
         return redirect("inventario:dashboard")
 
     # Una ampliación del BOM debe revisarse como delta, aunque el PAW tenga
@@ -437,15 +495,28 @@ def _material_comprado_completamente_recibido(compra):
 @require_POST
 @login_required
 @inventario_required
+@transaction.atomic
 def generar_entrega(request, pk):
     """Inventario define el destino y genera la salida física del material del PAW."""
     from compras_oil.models import PurchaseRequest
     from .models import WorkshopDeliveryLine
 
     compra = get_object_or_404(
-        PurchaseRequest.objects.prefetch_related("lineas", "recepcion_inventario__lineas"),
+        PurchaseRequest.objects.select_for_update().prefetch_related("lineas", "recepcion_inventario__lineas"),
         pk=pk,
     )
+
+    bloqueo = motivo_bloqueo(compra)
+    if bloqueo:
+        messages.error(request, bloqueo)
+        return redirect("inventario:dashboard")
+    existente = WorkshopDelivery.objects.filter(purchase_request=compra).first()
+    if existente:
+        messages.info(request, "Ya existe una entrega para esta solicitud. Consulte la entrega existente.")
+        return redirect("inventario:entrega_taller_detail", pk=existente.pk)
+    if not materiales_entregables(compra):
+        messages.error(request, "El PAW no tiene reserva disponible para una entrega física. Verifique su historial; no se generó entrega.")
+        return redirect("inventario:dashboard")
 
     if not compra.inventario_revisado_en:
         messages.error(request, "Primero debes revisar el BOM en Inventario.")
@@ -750,40 +821,42 @@ def _enviar_alerta_recepcion(recepcion, porcentaje, pendientes, umbral):
 
 @login_required
 @inventario_required
+@transaction.atomic
 def recepcion_detail(request, pk):
+    if request.method == "POST":
+        from compras_oil.models import PurchaseRequest
+        compra_id = get_object_or_404(InventoryReception, pk=pk).purchase_request_id
+        get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=compra_id)
     recepcion = get_object_or_404(
         InventoryReception.objects
         .select_related("purchase_request", "creado_por")
         .prefetch_related("lineas__purchase_line"),
         pk=pk
     )
+    cierre_historico = cierre_activo(recepcion.purchase_request)
+    bloqueo = motivo_bloqueo(recepcion.purchase_request)
+    if request.method == "POST" and bloqueo:
+        messages.error(request, bloqueo)
+        return redirect("inventario:recepcion_detail", pk=pk)
+    if request.method == "POST" and resumen_recepcion(recepcion.purchase_request)["completa"]:
+        messages.info(request, "La recepción física ya está completa; no se registró movimiento ni cambio de estado.")
+        return redirect("inventario:dashboard")
+
 
     # Solo deben aparecer en Recepción los ítems que realmente quedaron para compra.
     # Esto también evita que líneas históricas con cantidad 0 afecten estados/progreso.
     lineas_recepcion = recepcion.lineas.filter(
+        Q(cantidad_esperada__gt=0) | Q(cantidad_recibida__gt=0),
         purchase_line__cantidad_a_comprar__gt=0,
-        cantidad_esperada__gt=0,
+        purchase_line__cantidad_requerida__gt=0,
     ).select_related("purchase_line")
 
-    # Corrige recepciones antiguas que fueron creadas sin código/descripcion/unidad.
+    # Completar visualmente snapshots antiguos sin escribir al consultar.
     for linea in lineas_recepcion:
-        if linea.purchase_line:
-            actualizado = False
-
-            if not linea.codigo:
-                linea.codigo = linea.purchase_line.codigo or ""
-                actualizado = True
-
-            if not linea.descripcion:
-                linea.descripcion = linea.purchase_line.descripcion or ""
-                actualizado = True
-
-            if not linea.unidad:
-                linea.unidad = linea.purchase_line.unidad or ""
-                actualizado = True
-
-            if actualizado:
-                linea.save(update_fields=["codigo", "descripcion", "unidad"])
+        linea.esperada_real = max(linea.cantidad_esperada, linea.purchase_line.cantidad_a_comprar)
+        linea.codigo = linea.codigo or linea.purchase_line.codigo or ""
+        linea.descripcion = linea.descripcion or linea.purchase_line.descripcion or ""
+        linea.unidad = linea.unidad or linea.purchase_line.unidad or ""
 
     if request.method == "POST":
         # La recepción ahora afecta existencias por el INCREMENTO recibido.
@@ -795,7 +868,9 @@ def recepcion_detail(request, pk):
         datos_recepcion = []
 
         for linea in lineas_recepcion:
-            raw = request.POST.get(f"cantidad_recibida_{linea.id}") or "0"
+            raw = request.POST.get(f"cantidad_recibida_{linea.id}")
+            if raw is None or raw == "":
+                raw = str(linea.cantidad_recibida or 0)
             try:
                 cantidad = Decimal(raw.replace(",", "."))
             except Exception:
@@ -805,7 +880,7 @@ def recepcion_detail(request, pk):
             anterior = Decimal(linea.cantidad_recibida or 0)
             esperada = Decimal(linea.cantidad_esperada or 0)
 
-            if cantidad < 0 or cantidad > esperada:
+            if not cantidad.is_finite() or cantidad.as_tuple().exponent < -3 or cantidad < 0 or (cantidad > esperada and cantidad != anterior):
                 errores_recepcion.append(
                     f"{linea.codigo or linea.descripcion}: la cantidad recibida debe estar entre 0 y {esperada}."
                 )
@@ -834,7 +909,7 @@ def recepcion_detail(request, pk):
         with transaction.atomic():
             for linea, cantidad, anterior, fecha, observacion in datos_recepcion:
                 incremento = cantidad - anterior
-                esperada = Decimal(linea.cantidad_esperada or 0)
+                esperada = linea.esperada_real
 
                 # Solo el incremento nuevo genera entrada física y Kardex.
                 if incremento > 0:
@@ -958,6 +1033,10 @@ def recepcion_detail(request, pk):
                     linea.estado = "LISTO"
                 linea.save()
 
+        if not any(cantidad > anterior for _, cantidad, anterior, _, _ in datos_recepcion):
+            messages.success(request, "Datos de recepción guardados. No hubo nueva entrada física ni cambio de estado operativo.")
+            return redirect("inventario:recepcion_detail", pk=recepcion.pk)
+
         total = lineas_recepcion.count()
         listas = lineas_recepcion.filter(estado="LISTO").count()
         parciales = lineas_recepcion.filter(estado="PARCIAL").count()
@@ -965,12 +1044,13 @@ def recepcion_detail(request, pk):
         try:
             paw = recepcion.purchase_request.bom.workorder.paw
 
-            if total > 0 and _material_comprado_completamente_recibido(recepcion.purchase_request):
-                paw.estado_operativo = "MATERIAL_RECIBIDO"
-            elif listas > 0 or parciales > 0:
-                paw.estado_operativo = "MATERIAL_PARCIAL"
-
-            paw.save(update_fields=["estado_operativo"])
+            if paw.estado_operativo not in ESTADOS_AVANZADOS:
+                if total > 0 and _material_comprado_completamente_recibido(recepcion.purchase_request):
+                    paw.estado_operativo = "MATERIAL_RECIBIDO"
+                    paw.save(update_fields=["estado_operativo"])
+                elif (listas > 0 or parciales > 0) and paw.estado_operativo != "MATERIAL_RECIBIDO":
+                    paw.estado_operativo = "MATERIAL_PARCIAL"
+                    paw.save(update_fields=["estado_operativo"])
         except Exception:
             pass
 
@@ -994,7 +1074,7 @@ def recepcion_detail(request, pk):
         pendientes = []
 
         for linea in lineas_recepcion:
-            esperada = Decimal(linea.cantidad_esperada or 0)
+            esperada = linea.esperada_real
             recibida = Decimal(linea.cantidad_recibida or 0)
 
             if esperada <= 0:
@@ -1090,6 +1170,8 @@ def recepcion_detail(request, pk):
         "recepcion": recepcion,
         "lineas": lineas_recepcion,
         "transferencias_bodega": transferencias_bodega,
+        "cierre_historico": cierre_historico, "bloqueo": bloqueo,
+        "resumen": resumen_recepcion(recepcion.purchase_request),
     })
 
 
@@ -1099,6 +1181,12 @@ def recepcion_detail(request, pk):
 def recepcion_retirar_linea(request, pk, linea_pk):
     """Retira de recepción una línea pendiente sin borrar su trazabilidad histórica."""
     with transaction.atomic():
+        from compras_oil.models import PurchaseRequest
+        compra_id = get_object_or_404(InventoryReception, pk=pk).purchase_request_id
+        compra = get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=compra_id)
+        if motivo_bloqueo(compra):
+            messages.error(request, motivo_bloqueo(compra))
+            return redirect("inventario:recepcion_detail", pk=pk)
         recepcion = get_object_or_404(InventoryReception.objects.select_for_update(), pk=pk)
         linea = get_object_or_404(
             InventoryReceptionLine.objects.select_for_update().select_related("purchase_line"),
@@ -1154,6 +1242,11 @@ def recepcion_transferir_bodega(request, pk, linea_pk):
         return redirect("inventario:recepcion_detail", pk=pk)
 
     with transaction.atomic():
+        from compras_oil.models import PurchaseRequest
+        compra = get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=linea.recepcion.purchase_request_id)
+        if cierre_activo(compra):
+            messages.error(request, motivo_bloqueo(compra))
+            return redirect("inventario:recepcion_detail", pk=pk)
         linea = InventoryReceptionLine.objects.select_for_update().select_related(
             "recepcion__purchase_request", "purchase_line"
         ).get(pk=linea_pk, recepcion_id=pk)
@@ -1351,16 +1444,28 @@ def recepcion_transferir_bodega(request, pk, linea_pk):
 
 @login_required
 @inventario_required
+@transaction.atomic
 def entrega_taller_detail(request, pk):
     """Registra la entrega física y consume exclusivamente reservas del mismo PAW/línea."""
     from .models import InventoryReservation, InventoryMovement, InventoryStock
 
+    if request.method == "POST":
+        from compras_oil.models import PurchaseRequest
+        compra_id = get_object_or_404(WorkshopDelivery, pk=pk).purchase_request_id
+        get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=compra_id)
     entrega = get_object_or_404(
         WorkshopDelivery.objects
         .select_related("purchase_request", "creado_por")
         .prefetch_related("lineas__purchase_line"),
         pk=pk
     )
+    cierre_historico = cierre_activo(entrega.purchase_request)
+    bloqueo = motivo_bloqueo(entrega.purchase_request)
+
+
+    if request.method == "POST" and cierre_historico:
+        messages.error(request, bloqueo)
+        return redirect("inventario:entrega_taller_detail", pk=pk)
 
     if request.method == "POST" and request.POST.get("accion") == "cancelar_pendiente":
         # El cierre administrativo de pendientes históricos es exclusivo del administrador.
@@ -1386,6 +1491,10 @@ def entrega_taller_detail(request, pk):
         except ValueError as exc:
             messages.error(request, str(exc))
         return redirect("inventario:entrega_taller_detail", pk=entrega.pk)
+
+    if request.method == "POST" and bloqueo:
+        messages.error(request, bloqueo)
+        return redirect("inventario:entrega_taller_detail", pk=pk)
 
     if request.method == "POST" and request.POST.get("accion") == "actualizar_materiales":
         compra = entrega.purchase_request
@@ -1437,13 +1546,16 @@ def entrega_taller_detail(request, pk):
                     errores.append(f"Cantidad inválida para {linea.codigo or linea.descripcion}.")
                     continue
 
+            if not nueva.is_finite() or nueva.as_tuple().exponent < -3:
+                errores.append(f"Cantidad inválida para {linea.codigo or linea.descripcion}.")
+                continue
             if nueva < anterior:
                 errores.append(
                     f"{linea.codigo or linea.descripcion}: no puedes reducir una entrega ya contabilizada "
                     f"({anterior}). Para corregir una salida debe hacerse un movimiento de devolución/ajuste."
                 )
                 continue
-            if nueva > requerida:
+            if nueva > requerida and nueva != anterior:
                 errores.append(
                     f"{linea.codigo or linea.descripcion}: no puedes entregar {nueva}; el requerido es {requerida}."
                 )
@@ -1569,11 +1681,14 @@ def entrega_taller_detail(request, pk):
                             completa = False
                             break
 
-                    if completa:
+                    hubo_salida = any(incremento > 0 for _, _, _, incremento in datos)
+                    if completa and hubo_salida:
                         try:
                             paw = entrega.purchase_request.bom.workorder.paw
                             destino = getattr(entrega, "destino", "TALLER")
-                            if destino == "TALLER" and getattr(paw, "aplica_taller", True):
+                            if paw.estado_operativo in ESTADOS_AVANZADOS:
+                                pass
+                            elif destino == "TALLER" and getattr(paw, "aplica_taller", True):
                                 paw.estado_operativo = "ENTREGADO_TALLER"
                             elif destino == "INVENTARIO" and not getattr(paw, "aplica_taller", False) and not getattr(paw, "aplica_campo", False):
                                 paw.estado_operativo = "PRODUCTO_OK"
@@ -1601,14 +1716,14 @@ def entrega_taller_detail(request, pk):
                         request=request,
                         paw_numero=entrega.purchase_request.paw_numero,
                         modulo="INVENTARIO",
-                        accion=f"Entrega a {entrega.get_destino_display()}",
-                        descripcion=("Ingreso a bodega y liberación de reservas del PAW." if entrega.destino == "INVENTARIO" else "Salida física de inventario y consumo de reservas del PAW."),
+                        accion=f"Entrega a {entrega.get_destino_display()}" if hubo_salida else "Comentarios de entrega actualizados",
+                        descripcion=(("Ingreso a bodega y liberación de reservas del PAW." if entrega.destino == "INVENTARIO" else "Salida física de inventario y consumo de reservas del PAW.") if hubo_salida else "Sin cambio de cantidades ni existencias."),
                         objeto=entrega,
                     )
 
                 messages.success(
                     request,
-                    (f"Ingreso a {entrega.get_destino_display()} confirmado. El stock físico permanece y la reserva del PAW fue liberada." if entrega.destino == "INVENTARIO" else f"Entrega a {entrega.get_destino_display()} actualizada. Stock físico y reservas descontados correctamente.")
+                    (f"Ingreso a {entrega.get_destino_display()} confirmado. El stock físico permanece y la reserva del PAW fue liberada." if entrega.destino == "INVENTARIO" else f"Entrega a {entrega.get_destino_display()} actualizada. Stock físico y reservas descontados correctamente.") if hubo_salida else "Datos guardados. No se registró nueva entrega física."
                 )
                 return redirect("inventario:entrega_taller_detail", pk=entrega.pk)
             except ValueError as exc:
@@ -1618,7 +1733,8 @@ def entrega_taller_detail(request, pk):
     # Las cancelaciones/cierres administrativos anteriores se descuentan para no
     # volver a mostrar como pendiente una cantidad que ya fue saneada.
     from .models import DeliveryPendingCancellation
-    for linea in entrega.lineas.all():
+    lineas_entrega = list(entrega.lineas.all())
+    for linea in lineas_entrega:
         linea.reserva_pendiente_paw = _reserva_pendiente(linea.purchase_line_id)
         # cantidad_cancelada es @property del modelo (solo lectura). No intentar
         # asignarla aquí: eso provocaba AttributeError al abrir la entrega.
@@ -1628,9 +1744,11 @@ def entrega_taller_detail(request, pk):
             - Decimal(linea.cantidad_entregada or 0),
             Decimal("0"),
         )
+        linea.max_entregable = Decimal(linea.cantidad_entregada or 0) + min(linea.pendiente_real, linea.reserva_pendiente_paw)
         linea.pendiente_cancelable = (
             linea.pendiente_real
-            if linea.reserva_pendiente_paw == 0 else Decimal("0")
+            if not reservas_pendientes(entrega.purchase_request).filter(purchase_line_id=linea.purchase_line_id).exists()
+            else Decimal("0")
         )
         linea.recepcion_origen = InventoryReceptionLine.objects.filter(
             purchase_line_id=linea.purchase_line_id,
@@ -1651,8 +1769,9 @@ def entrega_taller_detail(request, pk):
         delivery_line__delivery=entrega,
     ).select_related("delivery_line", "creado_por").order_by("-creado_en")
     return render(request, "inventario/entrega_taller_detail.html", {
-        "entrega": entrega, "historial_bodega": historial_bodega,
+        "entrega": entrega, "lineas_entrega": lineas_entrega, "historial_bodega": historial_bodega,
         "historial_cancelaciones": historial_cancelaciones,
+        "cierre_historico": cierre_historico, "bloqueo": bloqueo,
     })
 
 
@@ -1696,7 +1815,15 @@ def entrega_taller_pdf(request, pk):
     styles = getSampleStyleSheet()
     story = []
 
-    story.append(Paragraph(f"<b>ENTREGA {entrega.get_destino_display().upper()}</b>", styles["Title"]))
+    cierre = cierre_activo(entrega.purchase_request)
+    tiene_cancelaciones = any(linea.cantidad_cancelada > 0 for linea in entrega.lineas.all())
+    titulo = "HISTORIAL DE ENTREGA - CIERRE ADMINISTRATIVO" if cierre else f"ENTREGA {entrega.get_destino_display().upper()}"
+    story.append(Paragraph(f"<b>{titulo}</b>", styles["Title"]))
+    if cierre:
+        from xml.sax.saxutils import escape
+        story.append(Paragraph("Cierre documental sin movimiento de inventario. Motivo: " + escape(cierre.motivo), styles["Normal"]))
+    if tiene_cancelaciones:
+        story.append(Paragraph("Contiene pendientes cerrados administrativamente. La cantidad entregada conserva únicamente lo registrado como entrega.", styles["Normal"]))
     story.append(Spacer(1, 8))
 
     story.append(Paragraph(
@@ -1750,7 +1877,8 @@ def entrega_taller_pdf(request, pk):
     story.append(Paragraph(entrega.comentarios or " ", styles["Normal"]))
 
     story.append(Spacer(1, 36))
-    story.append(Paragraph("<b>Firmas</b>", styles["Heading3"]))
+    if not cierre:
+        story.append(Paragraph("<b>Firmas</b>", styles["Heading3"]))
     story.append(Spacer(1, 32))
 
     firmas = Table([
@@ -1765,7 +1893,8 @@ def entrega_taller_pdf(request, pk):
         ("FONTSIZE", (0, 0), (-1, -1), 9),
     ]))
 
-    story.append(firmas)
+    if not cierre:
+        story.append(firmas)
     doc.build(story)
 
     buffer.seek(0)
@@ -2874,10 +3003,15 @@ def reserva_transicion(request):
         compra = PurchaseRequest.objects.filter(paw_numero__iexact=paw_numero).order_by("-id").first()
         if not compra:
             messages.error(request, f"No se encontró un PAW #{paw_numero} con solicitud/BOM en el sistema.")
-        elif cantidad <= 0:
-            messages.error(request, "La cantidad a reservar debe ser mayor que cero.")
+        elif not cantidad.is_finite() or cantidad <= 0 or cantidad.as_tuple().exponent < -3:
+            messages.error(request, "La cantidad a reservar debe ser mayor que cero y tener máximo tres decimales.")
         else:
             with transaction.atomic():
+                compra = get_object_or_404(PurchaseRequest.objects.select_for_update(), pk=compra.pk)
+                bloqueo = motivo_bloqueo(compra)
+                if bloqueo:
+                    messages.error(request, bloqueo)
+                    return redirect("inventario:reserva_transicion")
                 stock = get_object_or_404(InventoryStock.objects.select_for_update(), pk=stock_id)
                 if stock.empresa != InventoryStock.Empresa.IMPETUS:
                     messages.error(request, "La reserva de transición debe salir del inventario IMPETUS.")

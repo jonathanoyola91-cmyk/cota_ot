@@ -72,6 +72,14 @@ class InventoryReceptionAdmin(admin.ModelAdmin):
     search_fields = ("purchase_request__paw_numero", "purchase_request__paw_nombre")
     inlines = [InventoryReceptionLineInline]
 
+    def has_change_permission(self, request, obj=None):
+        from .cierre_historico import cierre_activo
+        return super().has_change_permission(request, obj) and not (obj and cierre_activo(obj.purchase_request))
+
+    def has_delete_permission(self, request, obj=None):
+        from .cierre_historico import cierre_activo
+        return super().has_delete_permission(request, obj) and not (obj and cierre_activo(obj.purchase_request))
+
 
 @admin.register(ReceptionWarehouseTransfer)
 class ReceptionWarehouseTransferAdmin(admin.ModelAdmin):
@@ -143,10 +151,12 @@ class WorkshopDeliveryAdmin(admin.ModelAdmin):
         return self.user_can_edit(request)
 
     def has_change_permission(self, request, obj=None):
-        return self.user_can_edit(request)
+        from .cierre_historico import cierre_activo
+        return self.user_can_edit(request) and not (obj and cierre_activo(obj.purchase_request))
 
     def has_delete_permission(self, request, obj=None):
-        return request.user.is_superuser
+        from .cierre_historico import cierre_activo
+        return request.user.is_superuser and not (obj and cierre_activo(obj.purchase_request))
 
     # ---------------- CAMPOS LISTA ----------------
 

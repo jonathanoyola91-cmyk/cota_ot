@@ -24,6 +24,10 @@ def reenviar_revision_reservas(request, bom_id):
         compra = get_object_or_404(
             PurchaseRequest.objects.select_for_update(), bom_id=bom_id,
         )
+        from inventario.cierre_historico import cierre_activo
+        if cierre_activo(compra):
+            messages.error(request, "Inventario archivó este PAW. Solicite una reapertura administrativa antes de añadir materiales.")
+            return redirect("bom_detail", bom_id=bom_id)
         paw = compra.bom.workorder.paw
         if compra.estado == "CERRADA" or paw.estado_operativo in ("FACTURADO", "RADICADO"):
             messages.error(request, "No se puede reabrir una PAW cerrada o facturada.")
@@ -176,7 +180,11 @@ def agregar_item_bom(request, bom_id):
 
     if request.method == "POST":
         Bom.objects.select_for_update().get(pk=bom.pk)
-        PurchaseRequest.objects.select_for_update().filter(bom=bom).first()
+        compra_existente = PurchaseRequest.objects.select_for_update().filter(bom=bom).first()
+        from inventario.cierre_historico import cierre_activo
+        if compra_existente and cierre_activo(compra_existente):
+            messages.error(request, "Inventario archivó este PAW. Solicite una reapertura administrativa antes de modificar el BOM.")
+            return redirect("bom_detail", bom_id=bom.id)
         if (PurchaseRequest.objects.filter(bom=bom, estado="CERRADA").exists()
                 or getattr(bom.workorder.paw, "estado_operativo", "") in {"EN_FACTURACION", "FACTURADO", "RADICADO"}):
             messages.error(request, "El PAW ya está cerrado o en facturación.")
@@ -367,7 +375,11 @@ def enviar_bom_compras(request, bom_id):
 
     if request.method == "POST":
         Bom.objects.select_for_update().get(pk=bom.pk)
-        PurchaseRequest.objects.select_for_update().filter(bom=bom).first()
+        compra_existente = PurchaseRequest.objects.select_for_update().filter(bom=bom).first()
+        from inventario.cierre_historico import cierre_activo
+        if compra_existente and cierre_activo(compra_existente):
+            messages.error(request, "Inventario archivó este PAW. Solicite una reapertura administrativa antes de modificar el BOM.")
+            return redirect("bom_detail", bom_id=bom.id)
         if (PurchaseRequest.objects.filter(bom=bom, estado="CERRADA").exists()
                 or getattr(bom.workorder.paw, "estado_operativo", "") in {"EN_FACTURACION", "FACTURADO", "RADICADO"}):
             messages.error(request, "El PAW ya está cerrado o en facturación.")

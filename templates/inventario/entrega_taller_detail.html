@@ -42,11 +42,13 @@
     <h2>Entrega a {{ entrega.get_destino_display }} · PAW {{ entrega.purchase_request.paw_numero }}</h2>
     <p><strong>Destino:</strong> {{ entrega.get_destino_display }}</p>
     <p>{{ entrega.purchase_request.paw_nombre }}</p>
-    <form method="post" style="margin:12px 0;">
+    {% if cierre_historico %}<p style="padding:12px;background:#f0fdf4;color:#166534;"><strong>Cerrado administrativamente.</strong> {{ cierre_historico.motivo }}</p>{% elif bloqueo %}<p style="color:#92400e;">{{ bloqueo }}</p>{% endif %}
+    {% if user.is_superuser and entrega.purchase_request.origen == "PAW" %}<p style="margin:12px 0;"><a class="btn" href="{% url 'inventario:cierre_historico_detail' entrega.purchase_request_id %}">Conciliar / cerrar todo el PAW sin movimiento</a></p>{% endif %}
+    {% if not bloqueo %}<form method="post" style="margin:12px 0;">
         {% csrf_token %}
         <button class="btn" type="submit" name="accion" value="actualizar_materiales">Actualizar materiales del PAW</button>
         <small>Incorpora materiales revisados o reservados que faltan en esta entrega. Conserva las cantidades ya entregadas.</small>
-    </form>
+    </form>{% endif %}
     <div style="padding:10px 12px;background:#eff6ff;border-radius:8px;margin:10px 0 14px;color:#1e3a8a;font-size:13px;">
         {% if entrega.destino == "INVENTARIO" %}
         Al guardar, el material queda en Inventario/Bodega: <strong>no sale del stock físico</strong>.
@@ -83,7 +85,7 @@
             </thead>
 
             <tbody>
-                {% for linea in entrega.lineas.all %}
+                {% for linea in lineas_entrega %}
                 <tr>
                     <td>{{ linea.codigo }}</td>
                     <td>{{ linea.descripcion }}</td>
@@ -105,11 +107,11 @@
                             type="number"
                             name="cantidad_entregada_{{ linea.id }}"
                             value="{{ linea.cantidad_entregada|default:0|unlocalize }}"
-                            min="0"
-                            max="{{ linea.cantidad_requerida_neta|unlocalize }}"
+                            min="{{ linea.cantidad_entregada|default:0|unlocalize }}"
+                            max="{{ linea.max_entregable|unlocalize }}"
                             step="0.001"
                             class="form-control input-entrega"
-                            {% if linea.cantidad_entregada >= linea.cantidad_requerida_neta %}disabled title="Sin cantidad pendiente de entregar"{% endif %}
+                            {% if bloqueo or linea.pendiente_real <= 0 or linea.reserva_pendiente_paw <= 0 %}disabled title="Sin saldo autorizado para nueva entrega"{% endif %}
                         >
                     </td>
 
@@ -117,12 +119,13 @@
                         <span
                             class="estado estado-span"
                             data-req="{{ linea.cantidad_requerida_neta|unlocalize }}"
+                            data-cancelada="{{ linea.cantidad_cancelada|unlocalize }}"
                         >
                             PENDIENTE
                         </span>
                     </td>
-                    <td>{% if linea.transferible > 0 %}<a href="#bodega-{{ linea.pk }}" class="btn">Liberar / transferir</a>{% else %}Sin saldo transferible{% endif %}
-                        {% if user.is_superuser and linea.pendiente_cancelable > 0 %}<br><a class="btn" href="#cancelar-{{ linea.pk }}">Cerrar pendiente (Admin)</a>{% endif %}
+                    <td>{% if not cierre_historico and linea.transferible > 0 %}<a href="#bodega-{{ linea.pk }}" class="btn">Liberar / transferir</a>{% else %}Sin saldo transferible{% endif %}
+                        {% if not cierre_historico and user.is_superuser and linea.pendiente_cancelable > 0 %}<br><a class="btn" href="#cancelar-{{ linea.pk }}" onclick="document.getElementById('cancelar-{{ linea.pk }}').open=true">Cerrar pendiente (Admin)</a>{% endif %}
                     </td>
                 </tr>
                 {% empty %}
@@ -140,9 +143,9 @@
 
         <br>
 
-        <button class="btn" type="submit">
+        {% if not bloqueo %}<button class="btn" type="submit">
             {% if entrega.destino == "INVENTARIO" %}Confirmar ingreso a bodega{% else %}Guardar entrega{% endif %}
-        </button>
+        </button>{% endif %}
 
         <a href="{% url 'inventario:entrega_taller_pdf' entrega.id %}" target="_blank" class="btn">
             Imprimir entrega PDF
@@ -153,8 +156,8 @@
         </a>
     </form>
 
-    {% for linea in entrega.lineas.all %}
-    {% if user.is_superuser and linea.pendiente_cancelable > 0 %}
+    {% for linea in lineas_entrega %}
+    {% if not cierre_historico and user.is_superuser and linea.pendiente_cancelable > 0 %}
     <details id="cancelar-{{ linea.pk }}" style="padding:16px;margin:12px 0;border:1px solid #cbd5e1;border-radius:8px;">
         <summary>Cerrar pendiente administrativo · {{ linea.codigo }} · {{ linea.descripcion }}</summary>
         <form method="post">
@@ -177,8 +180,8 @@
 
     <h3>Liberar / transferir material a bodega</h3>
     <p>IMPETUS libera la reserva sin aumentar la existencia física. OIL &amp; GAS libera la reserva y traslada la existencia. Guarde cualquier entrega pendiente antes de usar estos formularios.</p>
-    {% for linea in entrega.lineas.all %}
-    {% if linea.transferible > 0 %}
+    {% for linea in lineas_entrega %}
+    {% if not cierre_historico and linea.transferible > 0 %}
     <details id="bodega-{{ linea.pk }}" open style="padding:16px;margin:12px 0;border:1px solid #cbd5e1;border-radius:8px;">
         <summary><strong>{{ linea.codigo }} · {{ linea.descripcion }}</strong></summary>
         <form method="post" action="{% url 'inventario:entrega_transferir_bodega' entrega.pk linea.pk %}">
@@ -216,7 +219,10 @@ document.addEventListener("DOMContentLoaded", function(){
 
         badge.classList.remove("pendiente", "parcial", "entregado");
 
-        if(req <= 0){
+        if (parseFloat(badge.dataset.cancelada || 0) > 0 && val >= req) {
+            badge.textContent = "CIERRE ADM.";
+            badge.classList.add("entregado");
+        }else if(req <= 0){
             badge.textContent = "SIN PENDIENTE";
             badge.classList.add("entregado");
         }else if(val >= req){
