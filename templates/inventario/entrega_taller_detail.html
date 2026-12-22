@@ -60,13 +60,21 @@
     </div>
 
     <div class="progress-wrap">
-        <div id="progressBar" class="progress-bar"></div>
+        <div class="progress-bar" style="width:{{ avance_entrega.porcentaje }}%;"></div>
     </div>
 
     <div id="progressText" class="progress-text">
-        Progreso de entrega: 0%
+        Progreso registrado de todo el PAW: {{ avance_entrega.porcentaje }}% · {{ avance_entrega.lineas_completas }} / {{ avance_entrega.total_lineas }} líneas completadas
     </div>
 
+    {% if avance_entrega.pendiente_recepcion %}
+        <p style="color:#92400e;"><strong>Recepción parcial:</strong> puede entregar las cantidades reservadas ahora. Las demás permanecerán pendientes del mismo PAW.</p>
+    {% endif %}
+    {% if avance_entrega.lineas_por_incorporar %}
+        <p style="color:#92400e;">{{ avance_entrega.lineas_por_incorporar }} línea(s) del BOM aún por incorporar. Revise el BOM o use Actualizar materiales.</p>
+    {% endif %}
+    <h3>Material disponible para entregar ahora</h3>
+    <p>Registre la cantidad entregada acumulada, hasta el máximo indicado. Solo se descontará la diferencia respecto de lo ya entregado.</p>
     <form method="post">
         {% csrf_token %}
 
@@ -77,15 +85,15 @@
                     <th>Descripción</th>
                     <th>Unidad</th>
                     <th>Requerida / liberada / neta</th>
-                    <th>Reserva pendiente PAW</th>
-                    <th>Cantidad entregada</th>
-                    <th>Estado</th>
+                    <th>Ya entregada</th>
+                    <th>Disponible ahora</th>
+                    <th>Entregar hasta (acumulado)</th>
                     <th>Bodega</th>
                 </tr>
             </thead>
 
             <tbody>
-                {% for linea in lineas_entrega %}
+                {% for linea in lineas_disponibles %}
                 <tr>
                     <td>{{ linea.codigo }}</td>
                     <td>{{ linea.descripcion }}</td>
@@ -99,7 +107,10 @@
                     </td>
 
                     <td>
-                        <strong>{{ linea.reserva_pendiente_paw|floatformat:3 }}</strong>
+                        <strong>{{ linea.cantidad_entregada|default:0|floatformat:3 }}</strong>
+                    </td>
+                    <td>
+                        <strong>{{ linea.disponible_ahora|floatformat:3 }}</strong>
                     </td>
 
                     <td>
@@ -115,22 +126,13 @@
                         >
                     </td>
 
-                    <td>
-                        <span
-                            class="estado estado-span"
-                            data-req="{{ linea.cantidad_requerida_neta|unlocalize }}"
-                            data-cancelada="{{ linea.cantidad_cancelada|unlocalize }}"
-                        >
-                            PENDIENTE
-                        </span>
-                    </td>
                     <td>{% if not cierre_historico and linea.transferible > 0 %}<a href="#bodega-{{ linea.pk }}" class="btn">Liberar / transferir</a>{% else %}Sin saldo transferible{% endif %}
                         {% if not cierre_historico and user.is_superuser and linea.pendiente_cancelable > 0 %}<br><a class="btn" href="#cancelar-{{ linea.pk }}" onclick="document.getElementById('cancelar-{{ linea.pk }}').open=true">Cerrar pendiente (Admin)</a>{% endif %}
                     </td>
                 </tr>
                 {% empty %}
                 <tr>
-                    <td colspan="8">No hay líneas de entrega.</td>
+                    <td colspan="8">No hay material disponible para entregar en este momento.</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -144,17 +146,40 @@
         <br>
 
         {% if not bloqueo %}<button class="btn" type="submit">
-            {% if entrega.destino == "INVENTARIO" %}Confirmar ingreso a bodega{% else %}Guardar entrega{% endif %}
+            {% if not lineas_disponibles %}Guardar comentarios{% elif entrega.destino == "INVENTARIO" %}Confirmar ingreso a bodega{% else %}Guardar entrega{% endif %}
         </button>{% endif %}
 
         <a href="{% url 'inventario:entrega_taller_pdf' entrega.id %}" target="_blank" class="btn">
-            Imprimir entrega PDF
+            Imprimir PDF acumulado
         </a>
 
         <a href="/inventario/" class="btn btn-secondary">
             Volver
         </a>
     </form>
+
+    {% if lineas_esperando %}
+    <div style="margin:20px 0;">
+        <h3>Pendientes sin saldo disponible</h3>
+        <p>Estas líneas no pueden entregarse hasta que tengan una reserva disponible. Se habilitarán automáticamente al registrar la recepción correspondiente.</p>
+        <table><thead><tr><th>Código</th><th>Descripción</th><th>Requerida neta</th><th>Ya entregada</th><th>Saldo pendiente</th><th>Acción</th></tr></thead><tbody>
+        {% for linea in lineas_esperando %}
+        <tr><td>{{ linea.codigo }}</td><td>{{ linea.descripcion }}</td><td>{{ linea.cantidad_requerida_neta|floatformat:3 }}</td><td>{{ linea.cantidad_entregada|default:0|floatformat:3 }}</td><td>{{ linea.pendiente_real|floatformat:3 }}</td><td>{% if not cierre_historico and user.is_superuser and linea.pendiente_cancelable > 0 %}<a class="btn" href="#cancelar-{{ linea.pk }}" onclick="document.getElementById('cancelar-{{ linea.pk }}').open=true">Cerrar pendiente (Admin)</a>{% else %}Sin saldo{% endif %}</td></tr>
+        {% endfor %}
+        </tbody></table>
+    </div>
+    {% endif %}
+    {% if lineas_terminadas %}
+    <details style="margin:20px 0;">
+        <summary><strong>Historial de líneas completadas ({{ lineas_terminadas|length }})</strong></summary>
+        <p>Solo consulta. Estos ítems no participan en una nueva entrega.</p>
+        <table><thead><tr><th>Código</th><th>Descripción</th><th>Requerida neta</th><th>Entregada acumulada</th><th>Estado</th></tr></thead><tbody>
+        {% for linea in lineas_terminadas %}
+        <tr><td>{{ linea.codigo }}</td><td>{{ linea.descripcion }}</td><td>{{ linea.cantidad_requerida_neta|floatformat:3 }}</td><td>{{ linea.cantidad_entregada|default:0|floatformat:3 }}</td><td>{% if linea.cantidad_cancelada %}Cierre administrativo{% elif linea.cantidad_liberada_bodega %}Sin pendiente / liberación a bodega{% else %}Entregada{% endif %}</td></tr>
+        {% endfor %}
+        </tbody></table>
+    </details>
+    {% endif %}
 
     {% for linea in lineas_entrega %}
     {% if not cierre_historico and user.is_superuser and linea.pendiente_cancelable > 0 %}
@@ -204,94 +229,5 @@
     </tbody></table>
     {% endif %}
 </div>
-
-<script>
-document.addEventListener("DOMContentLoaded", function(){
-
-    function updateRow(row){
-        const input = row.querySelector(".input-entrega");
-        const badge = row.querySelector(".estado-span");
-
-        if(!input || !badge) return;
-
-        const val = parseFloat(input.value || 0);
-        const req = parseFloat(badge.dataset.req || 0);
-
-        badge.classList.remove("pendiente", "parcial", "entregado");
-
-        if (parseFloat(badge.dataset.cancelada || 0) > 0 && val >= req) {
-            badge.textContent = "CIERRE ADM.";
-            badge.classList.add("entregado");
-        }else if(req <= 0){
-            badge.textContent = "SIN PENDIENTE";
-            badge.classList.add("entregado");
-        }else if(val >= req){
-            badge.textContent = "ENTREGADO";
-            badge.classList.add("entregado");
-        }else if(val > 0){
-            badge.textContent = "PARCIAL";
-            badge.classList.add("parcial");
-        }else{
-            badge.textContent = "PENDIENTE";
-            badge.classList.add("pendiente");
-        }
-    }
-
-    function updateProgress(){
-        let total = 0;
-        let entregado = 0;
-
-        document.querySelectorAll("tbody tr").forEach(row => {
-            const input = row.querySelector(".input-entrega");
-            const badge = row.querySelector(".estado-span");
-
-            if(!input || !badge) return;
-
-            const req = parseFloat(badge.dataset.req || 0);
-            const val = parseFloat(input.value || 0);
-
-            total += req;
-            entregado += Math.min(val, req);
-        });
-
-        let pct = 100;
-
-        if(total > 0){
-            pct = Math.round((entregado / total) * 100);
-        }
-
-        if(pct > 100){
-            pct = 100;
-        }
-
-        const progressBar = document.getElementById("progressBar");
-        const progressText = document.getElementById("progressText");
-
-        if(progressBar){
-            progressBar.style.width = pct + "%";
-        }
-
-        if(progressText){
-            progressText.textContent = "Progreso de entrega: " + pct + "%";
-        }
-    }
-
-    document.querySelectorAll("tbody tr").forEach(row => {
-        updateRow(row);
-
-        const input = row.querySelector(".input-entrega");
-
-        if(input){
-            input.addEventListener("input", function(){
-                updateRow(row);
-                updateProgress();
-            });
-        }
-    });
-
-    updateProgress();
-
-});
-</script>
 
 {% endblock %}

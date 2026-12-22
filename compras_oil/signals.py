@@ -1,6 +1,4 @@
 """Sincronizaciones de Compras con el flujo principal del PAW."""
-from decimal import Decimal
-
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 
@@ -14,15 +12,8 @@ def _entrega_totalmente_registrada(compra):
     except Exception:
         return False
 
-    entregadas = {x.purchase_line_id: x for x in entrega.lineas.all()}
-    for linea in compra.lineas.filter(cantidad_requerida__gt=0):
-        linea_entrega = entregadas.get(linea.id)
-        if not linea_entrega:
-            return False
-        if Decimal(linea_entrega.cantidad_entregada or 0) < Decimal(linea_entrega.cantidad_requerida_neta or 0):
-            return False
-    return True
-
+    from inventario.entrega_sync import resumen_entrega
+    return resumen_entrega(entrega)["completa"]
 
 def _recepcion_totalmente_confirmada(compra):
     """Valida únicamente las obligaciones reales de una compra de Stock/HSE."""

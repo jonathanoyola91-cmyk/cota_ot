@@ -44,3 +44,73 @@ def sincronizar_entrega_existente(compra_id):
             fila.save(update_fields=["cantidad_requerida"])
             actualizadas += 1
     return creadas, actualizadas
+
+
+def recepcion_pendiente(compra):
+    """Faltan cantidades físicas o líneas por enviar desde Compras."""
+    from compras_oil.flujo import resumen_recepcion
+
+    resumen = resumen_recepcion(compra)
+    return bool(resumen["total"] and not resumen["completa"])
+
+
+def saldos_reservados_entrega(compra):
+    """Únicamente reservas que la entrega física de esta solicitud puede consumir."""
+    saldos = {}
+    for reserva in InventoryReservation.objects.filter(
+        purchase_request=compra,
+        purchase_line__request=compra,
+        estado=InventoryReservation.Estado.ACTIVA,
+    ):
+        saldo = max(reserva.cantidad - reserva.cantidad_consumida, Decimal("0"))
+        saldos[reserva.purchase_line_id] = saldos.get(reserva.purchase_line_id, Decimal("0")) + saldo
+    return saldos
+
+
+def resumen_entrega(entrega, lineas=None):
+    """El avance se calcula sobre todo el PAW, no solo sobre lo disponible hoy.
+
+    Incluye ampliaciones del BOM aún sin incorporar a la entrega para impedir
+    que una tanda parcial se marque como entrega completa.
+    """
+    compra = entrega.purchase_request
+    lineas = list(entrega.lineas.all()) if lineas is None else list(lineas)
+    requerimientos = {
+        linea.pk: Decimal(linea.cantidad_requerida or 0)
+        for linea in compra.lineas.filter(cantidad_requerida__gt=0)
+    }
+    reservas = saldos_reservados_entrega(compra)
+    total_requerido = total_entregado = Decimal("0")
+    completas = disponibles = 0
+    for linea in lineas:
+        actual = requerimientos.pop(linea.purchase_line_id, Decimal("0"))
+        neta = max(
+            max(Decimal(linea.cantidad_requerida or 0), actual)
+            - Decimal(linea.cantidad_liberada_bodega)
+            - Decimal(linea.cantidad_cancelada),
+            Decimal("0"),
+        )
+        entregada = Decimal(linea.cantidad_entregada or 0)
+        total_requerido += neta
+        total_entregado += min(entregada, neta)
+        completas += int(entregada >= neta)
+        # La línea solo admite salida hasta la cantidad ya incorporada/revisada.
+        disponibles += int(
+            linea.cantidad_requerida_neta > entregada
+            and reservas.get(linea.purchase_line_id, Decimal("0")) > 0
+        )
+    total_lineas = len(lineas) + len(requerimientos)
+    total_requerido += sum(requerimientos.values(), Decimal("0"))
+    pendiente_recepcion = recepcion_pendiente(compra)
+    completa = bool(total_lineas and completas == total_lineas and not pendiente_recepcion)
+    porcentaje = round(100 * total_entregado / total_requerido) if total_requerido else (100 if completa else 0)
+    return {
+        "total_lineas": total_lineas,
+        "lineas_completas": completas,
+        "lineas_disponibles": disponibles,
+        "completa": completa,
+        "pendiente_recepcion": pendiente_recepcion,
+        "porcentaje": 100 if completa else min(99, porcentaje),
+        "reservas": reservas,
+        "lineas_por_incorporar": len(requerimientos),
+    }

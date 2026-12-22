@@ -79,14 +79,14 @@
 <div class="panel">
     <h3>Material listo para entrega</h3>
     <div style="font-size:12px;color:#64748b;margin-bottom:12px;">
-        Inventario define el destino según el alcance del PAW. Si es solo Compras/Materiales, elige Cliente/Despacho o Inventario/Bodega. En Bodega se libera la reserva y el material queda disponible.
+        Puede generar la entrega con el material ya reservado, sin esperar el 100 % de la recepción. Seleccione el destino del PAW una sola vez. En Bodega se libera la reserva sin descontar el stock físico.
     </div>
     <table>
         <thead><tr><th>PAW</th><th>Nombre</th><th>Destino</th><th>Acción</th></tr></thead>
         <tbody>
         {% for c in listos_para_entrega %}
             <tr>
-                <td><strong>{{ c.paw_numero }}</strong></td><td>{{ c.paw_nombre }}</td>
+                <td><strong>{{ c.paw_numero }}</strong></td><td>{{ c.paw_nombre }}{% if c.entrega_parcial_disponible %}<br><small style="color:#92400e;">Entrega parcial disponible · faltan materiales por recibir</small>{% endif %}</td>
                 <td>
                     <form method="post" action="{% url 'inventario:generar_entrega' c.pk %}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                         {% csrf_token %}
@@ -114,7 +114,7 @@
 <div class="panel">
     <h3>Recepciones de inventario</h3>
     <div style="font-size:12px;color:#64748b;margin-bottom:12px;">
-        Solo se muestran recepciones pendientes o parciales. Al completar toda la recepción, el PAW sale de este bloque.
+        El PAW puede estar aquí y en entregas al mismo tiempo. Al completar toda la recepción, sale de este bloque; lo ya entregado no vuelve a quedar pendiente.
     </div>
 
     <table>
@@ -181,7 +181,7 @@
         <div>
             <h3 style="margin-bottom:4px;">Entregas pendientes</h3>
             <div style="font-size:12px;color:#64748b;">
-                Aquí permanecen las entregas físicas pendientes o parciales generadas por Inventario.
+                Se conserva una sola entrega por PAW; el saldo para entregar se actualiza con cada recepción.
             </div>
         </div>
         <span class="badge">{{ total_entregas }} pendiente{{ total_entregas|pluralize:"s" }}</span>
@@ -213,15 +213,18 @@
                     <div style="background:#e5e7eb;border-radius:999px;height:10px;overflow:hidden;width:180px;">
                         <div style="background:#2563eb;height:100%;width:{{ e.porcentaje_entrega }}%;border-radius:999px;"></div>
                     </div>
-                    {% if e.porcentaje_entrega > 0 %}
+                    {% if e.lineas_disponibles %}
+                        <div style="font-size:11px;color:#166534;margin-top:4px;font-weight:700;">
+                            {{ e.lineas_disponibles }} línea(s) con saldo disponible
+                        </div>
+                    {% elif e.pendiente_recepcion %}
                         <div style="font-size:11px;color:#92400e;margin-top:4px;font-weight:700;">
-                            Entrega parcial
+                            En espera de material (sin saldo para entregar ahora)
                         </div>
                     {% else %}
-                        <div style="font-size:11px;color:#64748b;margin-top:4px;">
-                            Pendiente de entrega
-                        </div>
+                        <div style="font-size:11px;color:#64748b;margin-top:4px;">Verificar reserva / actualizar materiales</div>
                     {% endif %}
+                    {% if e.pendiente_recepcion and e.lineas_disponibles %}<small>Recepción aún pendiente</small>{% endif %}
                 </td>
                 <td>{{ e.actualizado_en|date:"d/m/Y H:i" }}</td>
                 <td>

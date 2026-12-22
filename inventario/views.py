@@ -32,6 +32,7 @@ from .cierre_historico import (
     materiales_entregables, estado_paw,
 )
 from compras_oil.flujo import resumen_recepcion
+from .entrega_sync import resumen_entrega, recepcion_pendiente
 
 
 
@@ -114,39 +115,14 @@ def inventario_dashboard(request):
 
     for entrega in entregas_qs:
         lineas = list(entrega.lineas.all())
-        total_lineas = len(lineas)
-        lineas_completas = 0
-        cantidad_requerida_total = Decimal("0")
-        cantidad_entregada_total = Decimal("0")
-
-        for linea in lineas:
-            requerida = Decimal(linea.cantidad_requerida_neta or 0)
-            entregada = Decimal(linea.cantidad_entregada or 0)
-
-            cantidad_requerida_total += requerida
-            if requerida > 0:
-                cantidad_entregada_total += min(entregada, requerida)
-
-            if requerida <= 0 or entregada >= requerida:
-                lineas_completas += 1
-
+        avance = resumen_entrega(entrega, lineas)
         entrega.tiene_cancelaciones = any(linea.cantidad_cancelada > 0 for linea in lineas)
-        entrega.total_lineas = total_lineas
-        entrega.lineas_completas = lineas_completas
-        entrega.entrega_completa = (
-            total_lineas > 0
-            and lineas_completas == total_lineas
-        )
-
-        if cantidad_requerida_total > 0:
-            entrega.porcentaje_entrega = min(
-                100,
-                round(float(
-                    (cantidad_entregada_total / cantidad_requerida_total) * 100
-                ))
-            )
-        else:
-            entrega.porcentaje_entrega = 100 if entrega.entrega_completa else 0
+        entrega.total_lineas = avance["total_lineas"]
+        entrega.lineas_completas = avance["lineas_completas"]
+        entrega.entrega_completa = avance["completa"]
+        entrega.porcentaje_entrega = avance["porcentaje"]
+        entrega.lineas_disponibles = avance["lineas_disponibles"]
+        entrega.pendiente_recepcion = avance["pendiente_recepcion"]
 
         destino = str(getattr(entrega, "destino", "TALLER") or "TALLER").upper()
         entrega.destino_codigo = destino
@@ -156,6 +132,10 @@ def inventario_dashboard(request):
             historial_entregas.append(entrega)
         elif proceso_finalizado(entrega.purchase_request):
             conciliar(entrega.purchase_request, "Entrega incompleta de PAW cerrado o en facturación")
+        elif entrega.pendiente_recepcion:
+            # Haber entregado toda la tanda disponible no es una inconsistencia:
+            # la misma entrega espera la siguiente recepción de material.
+            entregas_taller_pendientes.append(entrega)
         elif not reservas_pendientes(entrega.purchase_request).exists():
             conciliar(entrega.purchase_request, "Entrega pendiente sin reserva activa")
         else:
@@ -202,8 +182,8 @@ def inventario_dashboard(request):
         .order_by("creado_en")
     )
 
-    # PAW revisados que ya tienen todo el material necesario disponible
-    # (por stock o por recepción de compra) y aún no tienen entrega generada.
+    # PAW revisados con material reservado disponible, incluso si aún
+    # faltan compras por recibir. Una sola entrega por solicitud.
     candidatos_entrega = (
         PurchaseRequest.objects
         .filter(inventario_revisado_en__isnull=False, origen=PurchaseRequest.Origen.PAW)
@@ -221,10 +201,11 @@ def inventario_dashboard(request):
             continue
         except Exception:
             pass
-        if compra.lineas.filter(cantidad_requerida__gt=0).exists() and _material_comprado_completamente_recibido(compra):
+        if compra.lineas.filter(cantidad_requerida__gt=0).exists():
             if materiales_entregables(compra):
+                compra.entrega_parcial_disponible = recepcion_pendiente(compra)
                 listos_para_entrega.append(compra)
-            else:
+            elif _material_comprado_completamente_recibido(compra):
                 conciliar(compra, "Material recibido/revisado sin reserva disponible para generar entrega")
 
     return render(request, "inventario/dashboard.html", {
@@ -550,7 +531,7 @@ def _material_comprado_completamente_recibido(compra):
 def generar_entrega(request, pk):
     """Inventario define el destino y genera la salida física del material del PAW."""
     from compras_oil.models import PurchaseRequest
-    from .models import WorkshopDeliveryLine
+    from .entrega_sync import sincronizar_entrega_existente
 
     compra = get_object_or_404(
         PurchaseRequest.objects.select_for_update().prefetch_related("lineas", "recepcion_inventario__lineas"),
@@ -561,8 +542,12 @@ def generar_entrega(request, pk):
     if bloqueo:
         messages.error(request, bloqueo)
         return redirect("inventario:dashboard")
+    if compra.origen != PurchaseRequest.Origen.PAW:
+        messages.error(request, "Esta entrega solo corresponde a solicitudes PAW.")
+        return redirect("inventario:dashboard")
     existente = WorkshopDelivery.objects.filter(purchase_request=compra).first()
     if existente:
+        sincronizar_entrega_existente(compra.pk)
         messages.info(request, "Ya existe una entrega para esta solicitud. Consulte la entrega existente.")
         return redirect("inventario:entrega_taller_detail", pk=existente.pk)
     if not materiales_entregables(compra):
@@ -576,10 +561,6 @@ def generar_entrega(request, pk):
     if not compra.lineas.filter(cantidad_requerida__gt=0).exists():
         messages.error(request, "No hay materiales activos para entregar.")
         return redirect("inventario:dashboard")
-    if not _material_comprado_completamente_recibido(compra):
-        messages.error(request, "Aún existen materiales comprados pendientes de recepción.")
-        return redirect("inventario:dashboard")
-
     destino = (request.POST.get("destino") or "").upper().strip()
     destinos_validos = {"TALLER", "CAMPO", "CLIENTE", "INVENTARIO"}
     if destino not in destinos_validos:
@@ -610,46 +591,17 @@ def generar_entrega(request, pk):
             )
             return redirect("inventario:dashboard")
 
-    with transaction.atomic():
-        entrega, created = WorkshopDelivery.objects.get_or_create(
-            purchase_request=compra,
-            defaults={"creado_por": request.user, "destino": destino},
-        )
-        if not created and entrega.destino != destino:
-            if entrega.lineas.filter(cantidad_entregada__gt=0).exists():
-                messages.error(request, "No puedes cambiar el destino porque la entrega ya inició.")
-                return redirect("inventario:entrega_taller_detail", pk=entrega.pk)
-            entrega.destino = destino
-            entrega.save(update_fields=["destino", "actualizado_en"])
-
-        creadas = 0
-        for linea in compra.lineas.filter(cantidad_requerida__gt=0):
-            linea_entrega, nueva = WorkshopDeliveryLine.objects.get_or_create(
-                delivery=entrega,
-                purchase_line=linea,
-                defaults={
-                    "codigo": linea.codigo or "",
-                    "descripcion": linea.descripcion or "",
-                    "unidad": linea.unidad or "",
-                    # Inventario entrega el total requerido por el BOM:
-                    # stock disponible + material comprado.
-                    "cantidad_requerida": Decimal(linea.cantidad_requerida or 0),
-                },
-            )
-            # Si Taller agregó un requerimiento incremental después de crear la entrega,
-            # actualizamos el total requerido sin tocar lo ya entregado.
-            requerida_actual = Decimal(linea.cantidad_requerida or 0)
-            if not nueva and Decimal(linea_entrega.cantidad_requerida or 0) != requerida_actual:
-                linea_entrega.cantidad_requerida = requerida_actual
-                linea_entrega.codigo = linea.codigo or linea_entrega.codigo
-                linea_entrega.descripcion = linea.descripcion or linea_entrega.descripcion
-                linea_entrega.unidad = linea.unidad or linea_entrega.unidad
-                linea_entrega.save(update_fields=["cantidad_requerida", "codigo", "descripcion", "unidad"])
-            creadas += int(nueva)
+    # La cabecera y sus líneas se reutilizan en todas las tandas. El sincronizador
+    # incorpora cantidades revisadas/reservadas sin tocar el acumulado entregado.
+    entrega = WorkshopDelivery.objects.create(
+        purchase_request=compra, creado_por=request.user, destino=destino,
+    )
+    creadas, _ = sincronizar_entrega_existente(compra.pk)
 
     messages.success(
         request,
-        f"Entrega a {entrega.get_destino_display()} generada por Inventario. Líneas nuevas: {creadas}."
+        f"Entrega a {entrega.get_destino_display()} generada por Inventario. Líneas nuevas: {creadas}. "
+        "Puede entregar el saldo reservado mientras llegan los demás materiales."
     )
     return redirect("inventario:entrega_taller_detail", pk=entrega.pk)
 
@@ -1038,11 +990,28 @@ def recepcion_detail(request, pk):
                     # Reserva automática: como esta línea nació del faltante de este PAW,
                     # lo recibido no queda libre para otro PAW.
                     requerida = Decimal(getattr(linea.purchase_line, "cantidad_requerida", 0) or 0)
-                    ya_reservado_linea = InventoryReservation.objects.filter(
+                    # Contabilizar también reservas históricas vinculadas por
+                    # línea: no crear una segunda reserva por el mismo material.
+                    reservas_linea = InventoryReservation.objects.filter(
                         purchase_line=linea.purchase_line,
-                        estado=InventoryReservation.Estado.ACTIVA,
+                    )
+                    saldo_activo = Decimal("0")
+                    consumida = Decimal("0")
+                    for reserva in reservas_linea:
+                        consumida += reserva.cantidad_consumida
+                        if reserva.estado == InventoryReservation.Estado.ACTIVA:
+                            saldo_activo += max(reserva.cantidad - reserva.cantidad_consumida, Decimal("0"))
+                    from .models import WorkshopDeliveryLine, ReceptionWarehouseTransfer
+                    fila_entrega = WorkshopDeliveryLine.objects.filter(purchase_line=linea.purchase_line).first()
+                    entregada = Decimal(fila_entrega.cantidad_entregada or 0) if fila_entrega else Decimal("0")
+                    cancelada = Decimal(fila_entrega.cantidad_cancelada) if fila_entrega else Decimal("0")
+                    liberada = ReceptionWarehouseTransfer.objects.filter(
+                        reception_line=linea,
                     ).aggregate(total=Sum("cantidad"))["total"] or Decimal("0")
-                    pendiente_reserva = max(requerida - Decimal(ya_reservado_linea), Decimal("0"))
+                    pendiente_reserva = max(
+                        requerida - max(entregada, consumida) - saldo_activo - liberada - cancelada,
+                        Decimal("0"),
+                    )
                     es_stock = recepcion.purchase_request.origen == "STOCK"
                     a_reservar = Decimal("0") if es_stock else min(incremento, pendiente_reserva)
 
@@ -1087,6 +1056,10 @@ def recepcion_detail(request, pk):
         if not any(cantidad > anterior for _, cantidad, anterior, _, _ in datos_recepcion):
             messages.success(request, "Datos de recepción guardados. No hubo nueva entrada física ni cambio de estado operativo.")
             return redirect("inventario:recepcion_detail", pk=recepcion.pk)
+
+        if recepcion.purchase_request.origen == "PAW":
+            from .entrega_sync import sincronizar_entrega_existente
+            sincronizar_entrega_existente(recepcion.purchase_request_id)
 
         total = lineas_recepcion.count()
         listas = lineas_recepcion.filter(estado="LISTO").count()
@@ -1217,7 +1190,9 @@ def recepcion_detail(request, pk):
         reception_line__recepcion=recepcion,
     ).select_related("reception_line", "stock_origen", "stock_destino", "creado_por")
 
+    entrega_existente = WorkshopDelivery.objects.filter(purchase_request=recepcion.purchase_request).first()
     return render(request, "inventario/recepcion_detail.html", {
+        "entrega_existente": entrega_existente,
         "recepcion": recepcion,
         "lineas": lineas_recepcion,
         "transferencias_bodega": transferencias_bodega,
@@ -1724,13 +1699,12 @@ def entrega_taller_detail(request, pk):
                     entrega.comentarios = request.POST.get("comentarios", "")
                     entrega.save(update_fields=["comentarios", "actualizado_en"])
 
-                    completa = True
-                    for linea in entrega.lineas.all():
-                        req = Decimal(linea.cantidad_requerida_neta or 0)
-                        ent = Decimal(linea.cantidad_entregada or 0)
-                        if req > 0 and ent < req:
-                            completa = False
-                            break
+                    # Reconsultar las líneas: el prefetched queryset contiene los
+                    # objetos originales; no dar por finalizada una tanda parcial.
+                    from .models import WorkshopDeliveryLine
+                    completa = resumen_entrega(
+                        entrega, WorkshopDeliveryLine.objects.filter(delivery=entrega)
+                    )["completa"]
 
                     hubo_salida = any(incremento > 0 for _, _, _, incremento in datos)
                     if completa and hubo_salida:
@@ -1783,8 +1757,12 @@ def entrega_taller_detail(request, pk):
     # Valores informativos para el template.
     # Las cancelaciones/cierres administrativos anteriores se descuentan para no
     # volver a mostrar como pendiente una cantidad que ya fue saneada.
-    from .models import DeliveryPendingCancellation
-    lineas_entrega = list(entrega.lineas.all())
+    from .models import DeliveryPendingCancellation, WorkshopDeliveryLine
+    # Volver a consultar después de una validación/rollback para mostrar
+    # únicamente los saldos efectivamente guardados.
+    lineas_entrega = list(WorkshopDeliveryLine.objects.filter(
+        delivery=entrega
+    ).select_related("purchase_line").order_by("pk"))
     for linea in lineas_entrega:
         linea.reserva_pendiente_paw = _reserva_pendiente(linea.purchase_line_id)
         # cantidad_cancelada es @property del modelo (solo lectura). No intentar
@@ -1795,7 +1773,8 @@ def entrega_taller_detail(request, pk):
             - Decimal(linea.cantidad_entregada or 0),
             Decimal("0"),
         )
-        linea.max_entregable = Decimal(linea.cantidad_entregada or 0) + min(linea.pendiente_real, linea.reserva_pendiente_paw)
+        linea.disponible_ahora = min(linea.pendiente_real, linea.reserva_pendiente_paw)
+        linea.max_entregable = Decimal(linea.cantidad_entregada or 0) + linea.disponible_ahora
         linea.pendiente_cancelable = (
             linea.pendiente_real
             if not reservas_pendientes(entrega.purchase_request).filter(purchase_line_id=linea.purchase_line_id).exists()
@@ -1805,12 +1784,27 @@ def entrega_taller_detail(request, pk):
             purchase_line_id=linea.purchase_line_id,
             recepcion__purchase_request=entrega.purchase_request,
         ).first()
+        if not proceso_finalizado(entrega.purchase_request) and Decimal(linea.purchase_line.cantidad_a_comprar or 0) > Decimal(
+            (linea.recepcion_origen.cantidad_recibida if linea.recepcion_origen else 0) or 0
+        ):
+            linea.pendiente_cancelable = Decimal("0")
         if linea.recepcion_origen:
             linea.transferible = min(
                 linea.reserva_pendiente_paw,
                 max(Decimal(linea.recepcion_origen.cantidad_recibida or 0) - Decimal(linea.cantidad_liberada_bodega), Decimal("0")),
                 max(Decimal(linea.cantidad_requerida_neta) - Decimal(linea.cantidad_entregada or 0), Decimal("0")),
             )
+
+    avance = resumen_entrega(entrega, lineas_entrega)
+    lineas_disponibles = [
+        linea for linea in lineas_entrega
+        if linea.pendiente_real > 0 and linea.reserva_pendiente_paw > 0
+    ]
+    lineas_esperando = [
+        linea for linea in lineas_entrega
+        if linea.pendiente_real > 0 and linea.reserva_pendiente_paw <= 0
+    ]
+    lineas_terminadas = [linea for linea in lineas_entrega if linea.pendiente_real <= 0]
 
     from .models import ReceptionWarehouseTransfer
     historial_bodega = ReceptionWarehouseTransfer.objects.filter(
@@ -1821,6 +1815,8 @@ def entrega_taller_detail(request, pk):
     ).select_related("delivery_line", "creado_por").order_by("-creado_en")
     return render(request, "inventario/entrega_taller_detail.html", {
         "entrega": entrega, "lineas_entrega": lineas_entrega, "historial_bodega": historial_bodega,
+        "lineas_disponibles": lineas_disponibles, "lineas_esperando": lineas_esperando,
+        "lineas_terminadas": lineas_terminadas, "avance_entrega": avance,
         "historial_cancelaciones": historial_cancelaciones,
         "cierre_historico": cierre_historico, "bloqueo": bloqueo,
     })
@@ -1875,6 +1871,7 @@ def entrega_taller_pdf(request, pk):
         story.append(Paragraph("Cierre documental sin movimiento de inventario. Motivo: " + escape(cierre.motivo), styles["Normal"]))
     if tiene_cancelaciones:
         story.append(Paragraph("Contiene pendientes cerrados administrativamente. La cantidad entregada conserva únicamente lo registrado como entrega.", styles["Normal"]))
+    story.append(Paragraph("Registro acumulado de entregas del PAW; las cantidades entregadas no corresponden necesariamente a una nueva tanda.", styles["Normal"]))
     story.append(Spacer(1, 8))
 
     story.append(Paragraph(
@@ -1903,8 +1900,8 @@ def entrega_taller_pdf(request, pk):
             linea.codigo or "",
             Paragraph(linea.descripcion or "", styles["Normal"]),
             linea.unidad or "",
-            f"{Decimal(linea.cantidad_requerida_neta or 0):.0f}",
-            f"{Decimal(linea.cantidad_entregada or 0):.0f}",
+            f"{Decimal(linea.cantidad_requerida_neta or 0):.3f}".rstrip("0").rstrip("."),
+            f"{Decimal(linea.cantidad_entregada or 0):.3f}".rstrip("0").rstrip("."),
         ])
 
     table = Table(

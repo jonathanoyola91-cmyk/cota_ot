@@ -363,3 +363,170 @@ class CierreHistoricoTests(TestCase):
         self.post(views.retencion_historica_stock, self.stock.pk, datos)
         self.assertEqual(cierre.retenciones.get().resultado, "CONCILIADA")
         self.verificar_stock(movimientos=1)
+
+    def test_entrega_por_tandas_sin_duplicar_y_compras_continua(self):
+        """A se entrega primero, B llega en dos tandas y nunca vuelve A a la lista activa."""
+        from unittest.mock import MagicMock
+        from compras_oil import views as compras_views
+
+        self.compra.revision_reservas_pendiente = False
+        self.compra.save(update_fields=["revision_reservas_pendiente"])
+        self.paw.estado_operativo = "EN_COMPRAS"
+        self.paw.save(update_fields=["estado_operativo"])
+        self.rlinea.cantidad_recibida = 0
+        self.rlinea.estado = "PENDIENTE"
+        self.rlinea.save()
+        segunda = PurchaseLine.objects.create(
+            request=self.compra, codigo="DEF", descripcion="Segunda",
+            cantidad_requerida=3, cantidad_revisada_inventario=3,
+        )
+        segundo_stock = InventoryStock.objects.create(
+            empresa="IMPETUS", catalogo="IMPETUS", catalogo_item_id=2,
+            codigo="DEF", cantidad_fisica=0, cantidad_reservada=0, costo_promedio=8,
+        )
+
+        # Aislar únicamente la búsqueda de catálogo y el envío de correo:
+        # se ejecutan las vistas reales, reservas, movimientos y guardados.
+        catalogo = MagicMock()
+        def recibir(stock, cantidades):
+            with patch("inventario.views._catalog_model_for_empresa", return_value=("IMPETUS", catalogo)), \
+                    patch("inventario.views._get_or_create_stock", return_value=stock), \
+                    patch("inventario.views._enviar_alerta_recepcion", return_value=0):
+                self.post(views.recepcion_detail, self.recepcion.pk, cantidades)
+
+        def detalle(entrega):
+            request = self.factory.get("/")
+            request.user = self.admin
+            with patch("inventario.views.render", return_value=HttpResponse("OK")) as render:
+                views.entrega_taller_detail(request, entrega.pk)
+                return render.call_args.args[2]
+
+        self.assertEqual(self.panel()["listos_para_entrega"], [])
+        recibir(self.stock, {f"cantidad_recibida_{self.rlinea.pk}": "2"})
+        panel = self.panel()
+        self.assertEqual(panel["recepciones"], [self.recepcion])
+        self.assertEqual(panel["listos_para_entrega"], [self.compra])
+        self.verificar_stock(fisico=12, reservado=2, movimientos=1)
+
+        self.post(views.generar_entrega, self.compra.pk, {"destino": "TALLER"})
+        entrega = WorkshopDelivery.objects.get(purchase_request=self.compra)
+        a = entrega.lineas.get(purchase_line=self.linea)
+        b = entrega.lineas.get(purchase_line=segunda)
+        self.assertEqual(detalle(entrega)["lineas_disponibles"], [a])
+        self.assertEqual(detalle(entrega)["lineas_esperando"], [b])
+        self.assertEqual(self.panel()["entregas"], [entrega])
+        self.assertEqual(self.panel()["recepciones"], [self.recepcion])
+
+        # No permitir entrega de una línea aún sin entrada/reserva.
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{b.pk}": "1"})
+        self.verificar_stock(fisico=12, reservado=2, movimientos=1)
+
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{a.pk}": "2"})
+        self.verificar_stock(fisico=10, reservado=0, movimientos=2)
+        self.paw.refresh_from_db()
+        self.assertNotEqual(self.paw.estado_operativo, "ENTREGADO_TALLER")
+        panel = self.panel()
+        self.assertEqual(panel["entregas"], [entrega])
+        self.assertEqual(panel["historial_entregas"], [])
+        self.assertFalse(panel["por_conciliar"])
+        self.assertEqual(detalle(entrega)["lineas_disponibles"], [])
+        self.assertEqual(detalle(entrega)["lineas_terminadas"], [a])
+
+        # Repetir generación y guardado no crea otra cabecera, línea ni salida.
+        self.post(views.generar_entrega, self.compra.pk, {"destino": "TALLER"})
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{a.pk}": "2"})
+        self.assertEqual(WorkshopDelivery.objects.count(), 1)
+        self.assertEqual(WorkshopDeliveryLine.objects.count(), 2)
+        self.verificar_stock(fisico=10, reservado=0, movimientos=2)
+
+        # Una línea que aún no estaba enviada desde Compras puede continuar.
+        self.compra.refresh_from_db()
+        self.assertFalse(compras_views._compra_bloqueada_por_operacion(self.compra))
+        request = self.factory.post("/")
+        request.user = self.admin
+        with patch("compras_oil.views.tiene_rol", return_value=True), \
+                patch("compras_oil.views._estado_flujo_linea", return_value={"aprobado": True}), \
+                patch("compras_oil.views.messages"):
+            compras_views.enviar_linea_inventario(request, segunda.pk)
+        rb = self.recepcion.lineas.get(purchase_line=segunda)
+
+        recibir(segundo_stock, {f"cantidad_recibida_{rb.pk}": "1"})
+        ctx = detalle(entrega)
+        self.assertEqual(ctx["lineas_disponibles"], [b])
+        self.assertEqual(ctx["lineas_terminadas"], [a])
+        self.assertEqual(ctx["lineas_disponibles"][0].max_entregable, 1)
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{b.pk}": "3"})
+        b.refresh_from_db()
+        self.assertEqual(b.cantidad_entregada or 0, 0)
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{b.pk}": "1"})
+        segundo_stock.refresh_from_db()
+        self.assertEqual(segundo_stock.cantidad_fisica, 0)
+        self.assertEqual(segundo_stock.cantidad_reservada, 0)
+        self.assertEqual(detalle(entrega)["lineas_disponibles"], [])
+
+        recibir(segundo_stock, {f"cantidad_recibida_{rb.pk}": "3"})
+        panel = self.panel()
+        self.assertEqual(panel["recepciones"], [])
+        self.assertEqual(panel["recepciones_completas"], [self.recepcion])
+        self.assertEqual(panel["entregas"], [entrega])
+        self.assertEqual(panel["historial_entregas"], [])
+        ctx = detalle(entrega)
+        self.assertEqual(ctx["lineas_disponibles"], [b])
+        self.assertEqual(ctx["lineas_disponibles"][0].disponible_ahora, 2)
+        self.assertEqual(ctx["lineas_disponibles"][0].max_entregable, 3)
+        self.assertEqual(ctx["lineas_terminadas"], [a])
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{b.pk}": "3"})
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{b.pk}": "3"})
+        a.refresh_from_db()
+        b.refresh_from_db()
+        segundo_stock.refresh_from_db()
+        self.paw.refresh_from_db()
+        self.assertEqual((a.cantidad_entregada, b.cantidad_entregada), (2, 3))
+        self.assertEqual((segundo_stock.cantidad_fisica, segundo_stock.cantidad_reservada), (0, 0))
+        self.assertEqual(self.paw.estado_operativo, "ENTREGADO_TALLER")
+        self.assertEqual(WorkshopDelivery.objects.count(), 1)
+        self.assertEqual(WorkshopDeliveryLine.objects.count(), 2)
+        self.assertEqual(InventoryMovement.objects.filter(tipo="ENTREGA").count(), 3)
+        self.assertEqual(InventoryMovement.objects.filter(tipo="RECEPCION").count(), 3)
+        self.assertEqual(self.panel()["entregas"], [])
+        self.assertEqual(self.panel()["historial_entregas"], [entrega])
+
+    def test_entrega_parcial_de_stock_antes_de_primera_recepcion(self):
+        self.compra.revision_reservas_pendiente = False
+        self.compra.save(update_fields=["revision_reservas_pendiente"])
+        self.linea.cantidad_disponible = 1
+        self.linea.save()
+        self.rlinea.cantidad_esperada = 1
+        self.rlinea.cantidad_recibida = 0
+        self.rlinea.estado = "PENDIENTE"
+        self.rlinea.save()
+        self.stock.cantidad_reservada = 1
+        self.stock.save(update_fields=["cantidad_reservada"])
+        InventoryReservation.objects.create(
+            stock=self.stock, purchase_request=self.compra, purchase_line=self.linea, cantidad=1,
+        )
+        self.assertEqual(self.panel()["listos_para_entrega"], [self.compra])
+        self.post(views.generar_entrega, self.compra.pk, {"destino": "TALLER"})
+        entrega = WorkshopDelivery.objects.get(purchase_request=self.compra)
+        linea = entrega.lineas.get()
+        self.post(views.entrega_taller_detail, entrega.pk, {f"cantidad_entregada_{linea.pk}": "1"})
+        self.verificar_stock(fisico=9, reservado=0, movimientos=1)
+        panel = self.panel()
+        self.assertEqual(panel["recepciones"], [self.recepcion])
+        self.assertEqual(panel["entregas"], [entrega])
+        self.assertEqual(panel["historial_entregas"], [])
+
+    def test_no_finalizar_entrega_si_falta_linea_del_bom(self):
+        from .entrega_sync import resumen_entrega
+
+        entrega, linea = self.entrega()
+        linea.cantidad_entregada = 2
+        linea.save(update_fields=["cantidad_entregada"])
+        PurchaseLine.objects.create(
+            request=self.compra, codigo="NUEVO", descripcion="Ampliado",
+            cantidad_requerida=1, cantidad_revisada_inventario=0,
+        )
+        avance = resumen_entrega(entrega)
+        self.assertFalse(avance["completa"])
+        self.assertEqual(avance["lineas_por_incorporar"], 1)
+        self.assertLess(avance["porcentaje"], 100)

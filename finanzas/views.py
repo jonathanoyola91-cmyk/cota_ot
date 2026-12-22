@@ -627,7 +627,10 @@ def marcar_pagado(request, linea_id):
             compra.save(update_fields=["estado", "actualizado_en"])
 
             paw = compra.bom.workorder.paw
-            if paw:
+            if paw and paw.estado_operativo not in {
+                "MATERIAL_PARCIAL", "MATERIAL_RECIBIDO", "ENTREGADO_TALLER",
+                "PRODUCTO_OK", "EN_FACTURACION", "FACTURADO", "RADICADO",
+            }:
                 paw.estado_operativo = "PAGO_OK"
                 paw.save(update_fields=["estado_operativo"])
                 

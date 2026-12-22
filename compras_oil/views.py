@@ -167,7 +167,9 @@ def _linea_en_inventario(linea):
     except Exception:
         return False
 
-    return InventoryReceptionLine.objects.filter(purchase_line=linea, cantidad_esperada__gt=0).exists()
+    return InventoryReceptionLine.objects.filter(purchase_line=linea).filter(
+        Q(cantidad_esperada__gt=0) | Q(cantidad_recibida__gt=0)
+    ).exists()
 
 
 def _recepcion_completa(compra):
@@ -193,9 +195,10 @@ def _compra_bloqueada_por_operacion(compra):
     if cierre_activo(compra) or compra.estado == PurchaseRequest.Estado.CERRADA or revision_pendiente(compra):
         return True
 
-    # La entrega física pertenece a Inventario. Desde su creación, Compras no
-    # puede reenviar, editar ni cambiar el PAW a una etapa anterior.
-    if _get_entrega(compra):
+    # Una entrega parcial no termina Compras: aún puede haber líneas que
+    # deban aprobarse y enviarse a recepción. Mantener el bloqueo al completar
+    # toda la recepción y conservar la protección de procesos cerrados.
+    if _get_entrega(compra) and recepcion_completa(compra):
         return True
 
     paw = _get_paw_from_compra(compra)
@@ -211,16 +214,8 @@ def _entrega_completa(compra):
     if not entrega:
         return False
 
-    lineas = list(entrega.lineas.all())
-    if not lineas:
-        return False
-
-    for linea in lineas:
-        requerida = Decimal(linea.cantidad_requerida_neta or 0)
-        entregada = Decimal(linea.cantidad_entregada or 0)
-        if requerida > 0 and entregada < requerida:
-            return False
-    return True
+    from inventario.entrega_sync import resumen_entrega
+    return resumen_entrega(entrega)["completa"]
 
 @require_POST
 @login_required
@@ -249,7 +244,7 @@ def aprobar_gerencia_compra(request, pk):
     aprobacion.save()
 
     paw = _get_paw_from_compra(compra)
-    if paw:
+    if paw and not _get_entrega(compra):
         paw.estado_operativo = "APROBADO_GERENCIA"
         paw.save(update_fields=["estado_operativo"])
 
@@ -696,6 +691,18 @@ def paw_detail(request, pk):
     if cierre_activo(compra):
         messages.info(request, "Inventario tiene un cierre administrativo para este PAW. Las compras quedan en consulta; los datos financieros no se modificaron.")
     compra_bloqueada = _compra_bloqueada_por_operacion(compra) or recepcion_completa(compra)
+    entrega_iniciada = _get_entrega(compra) is not None
+
+    def proteger_lineas_en_inventario(formset):
+        if entrega_iniciada:
+            from inventario.models import InventoryReceptionLine
+            bloqueadas = set(InventoryReceptionLine.objects.filter(
+                recepcion__purchase_request=compra,
+            ).filter(Q(cantidad_esperada__gt=0) | Q(cantidad_recibida__gt=0)).values_list("purchase_line_id", flat=True))
+            for form in formset.forms:
+                if form.instance.pk in bloqueadas:
+                    for nombre in form._meta.fields:
+                        form.fields[nombre].disabled = True
 
     if request.method == "POST":
         if not tiene_rol(request.user, ["COMPRAS", "ADMIN"]):
@@ -705,8 +712,8 @@ def paw_detail(request, pk):
         if compra_bloqueada:
             messages.info(
                 request,
-                "Compras está bloqueado porque Inventario ya tomó la entrega. "
-                "El proceso continúa únicamente en Inventario y Taller.",
+                "La gestión de Compras está finalizada, bloqueada por revisión o cerrada. "
+                "Consulte el estado del PAW antes de continuar.",
             )
             return redirect("compras_oil:paw_detail", pk=compra.pk)
 
@@ -714,6 +721,7 @@ def paw_detail(request, pk):
         # una entrega reabría indebidamente el flujo del PAW.
 
         formset = PurchaseLineFormSet(request.POST, queryset=queryset)
+        proteger_lineas_en_inventario(formset)
         if formset.is_valid():
             permitidas = set(queryset.values_list("pk", flat=True))
             if any(f.instance.pk not in permitidas for f in formset.forms):
@@ -724,6 +732,7 @@ def paw_detail(request, pk):
             return redirect("compras_oil:paw_detail", pk=compra.pk)
     else:
         formset = PurchaseLineFormSet(queryset=queryset)
+        proteger_lineas_en_inventario(formset)
 
     total_requerido = Decimal("0")
     total_a_comprar = Decimal("0")
@@ -915,6 +924,10 @@ def enviar_linea_finanzas(request, linea_id):
         messages.error(request, "No puedes modificar esta compra: Inventario ya tomó la entrega o el proceso fue cerrado.")
         return redirect("compras_oil:paw_detail", pk=compra.pk)
 
+    if _get_entrega(compra) and _linea_en_inventario(linea):
+        messages.info(request, "Este ítem ya fue enviado a Inventario. Continúe con los demás materiales.")
+        return redirect("compras_oil:paw_detail", pk=compra.pk)
+
     if linea.tipo_pago != "CONTADO":
         messages.error(request, "Este ítem no es de contado; debe enviarse a Gerencia.")
         return redirect("compras_oil:paw_detail", pk=compra.pk)
@@ -953,6 +966,10 @@ def enviar_linea_gerencia(request, linea_id):
 
     if _compra_bloqueada_por_operacion(compra):
         messages.error(request, "No puedes modificar esta compra: Inventario ya tomó la entrega o el proceso fue cerrado.")
+        return redirect("compras_oil:paw_detail", pk=compra.pk)
+
+    if _get_entrega(compra) and _linea_en_inventario(linea):
+        messages.info(request, "Este ítem ya fue enviado a Inventario. Continúe con los demás materiales.")
         return redirect("compras_oil:paw_detail", pk=compra.pk)
 
     if linea.tipo_pago != "CREDITO":
@@ -1012,7 +1029,7 @@ def enviar_finanzas(request, pk):
 
     paw = _get_paw_from_compra(compra)
 
-    if paw:
+    if paw and not _get_entrega(compra):
         paw.estado_operativo = "EN_FINANZAS"
         paw.save(update_fields=["estado_operativo"])
 
@@ -1091,7 +1108,7 @@ def enviar_aprobacion(request, pk):
 
     paw = _get_paw_from_compra(compra)
 
-    if paw:
+    if paw and not _get_entrega(compra):
         paw.estado_operativo = "EN_APROBACION"
         paw.save(update_fields=["estado_operativo"])
 

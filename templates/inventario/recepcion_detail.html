@@ -127,6 +127,11 @@
     <p>{{ recepcion.purchase_request.paw_nombre }}</p>
     {% if cierre_historico %}<div style="padding:12px;background:#f0fdf4;color:#166534;border-radius:8px;"><strong>Cerrado administrativamente.</strong> {{ cierre_historico.motivo }}</div>{% elif bloqueo %}<p style="color:#92400e;">{{ bloqueo }}</p>{% endif %}
     {% if resumen.completa %}<p style="padding:10px;background:#eff6ff;color:#1e40af;">Recepción física completa: {{ resumen.listas }} / {{ resumen.total }} líneas. No es necesario volver a recibir.</p>{% endif %}
+    {% if entrega_existente %}
+        <p><a class="btn" href="{% url 'inventario:entrega_taller_detail' entrega_existente.pk %}">Ver entrega del PAW</a> El material ya entregado se conserva en su historial.</p>
+    {% elif recepcion.purchase_request.origen == "PAW" and not bloqueo %}
+        <p>El material reservado puede entregarse sin esperar a completar la recepción. <a href="{% url 'inventario:dashboard' %}">Consultar entregas disponibles</a>.</p>
+    {% endif %}
     {% if resumen.sin_enviar %}<p style="color:#92400e;">{{ resumen.sin_enviar }} línea(s) aún sin enviar desde Compras; no pueden recibirse desde esta pantalla.</p>{% endif %}
     {% if user.is_superuser and recepcion.purchase_request.origen == "PAW" %}<p style="margin:12px 0;"><a class="btn" href="{% url 'inventario:cierre_historico_detail' recepcion.purchase_request_id %}">Conciliar / cerrar PAW histórico</a></p>{% endif %}
 
