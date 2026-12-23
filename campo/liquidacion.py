@@ -20,14 +20,16 @@ def _clave(servicio_id, fecha, nombre):
     return servicio_id, fecha, nombre.strip().casefold()
 
 
-def _fila(servicio, fecha, dia, tecnico, rol, clasificacion, campo, movilizacion, conductor, fuente):
+def _fila(servicio, fecha, dia, tecnico, rol, clasificacion, campo, movilizacion, conductor, fuente, movilizacion_nocturna=CERO, nocturno=CERO):
     paw = servicio.paw
     return {
         "fecha": fecha, "dia": dia, "paw": paw.numero_paw,
         "nombre": paw.nombre_paw, "campo": paw.campo,
         "tecnico": tecnico, "rol": rol, "clasificacion": clasificacion,
         "bono_campo": campo, "bono_movilizacion": movilizacion,
-        "bono_conductor": conductor, "total_dia": campo + movilizacion + conductor,
+        "bono_movilizacion_nocturna": movilizacion_nocturna, "bono_nocturno": nocturno,
+        "bono_conductor": conductor,
+        "total_dia": campo + movilizacion + movilizacion_nocturna + nocturno + conductor,
         "fuente": fuente,
     }
 
@@ -70,6 +72,7 @@ def filas_bonos(fecha_inicio=None, fecha_fin=None, servicio_id=None):
             claim.servicio, claim.fecha, dias.get((claim.servicio_id, claim.fecha), "—"),
             claim.tecnico_nombre, claim.get_rol_display(), claim.clasificacion_texto,
             claim.bono_campo, claim.bono_movilizacion, claim.bono_conductor, "Aprobado",
+            movilizacion_nocturna=claim.bono_movilizacion_nocturna, nocturno=claim.bono_nocturno,
         ))
 
     for gasto in gastos:
@@ -110,6 +113,8 @@ def resumen_tecnico(filas):
         "dias_lider": sum(bool(f["bono_campo"]) and f["rol"] == "Especialista líder" for f in filas),
         "dias_apoyo": sum(bool(f["bono_campo"]) and f["rol"] == "Especialista apoyo" for f in filas),
         "dias_movilizacion": sum(bool(f["bono_movilizacion"]) for f in filas),
+        "dias_movilizacion_nocturna": sum(bool(f.get("bono_movilizacion_nocturna", CERO)) for f in filas),
+        "dias_nocturno": sum(bool(f.get("bono_nocturno", CERO)) for f in filas),
         "dias_conductor": sum(bool(f["bono_conductor"]) for f in filas),
         "total": sum((f["total_dia"] for f in filas), CERO),
         "detalle": filas,

@@ -16,6 +16,8 @@ from .liquidacion import filas_bonos, resumen_tecnico
 from .models import (
     BONO_APOYO,
     BONO_CONDUCTOR,
+    BONO_MOVILIZACION_NOCTURNA,
+    BONO_NOCTURNO,
     BONO_LIDER,
     BONO_MOVILIZACION_PERSONA,
     FieldService,
@@ -622,11 +624,15 @@ def reporte_bonos(request):
         "total_dias_lider": total["dias_lider"],
         "total_dias_apoyo": total["dias_apoyo"],
         "total_dias_movilizacion": total["dias_movilizacion"],
+        "total_dias_movilizacion_nocturna": total["dias_movilizacion_nocturna"],
+        "total_dias_nocturno": total["dias_nocturno"],
         "total_dias_conductor": total["dias_conductor"],
         "bono_lider": BONO_LIDER,
         "bono_apoyo": BONO_APOYO,
         "bono_movilizacion": BONO_MOVILIZACION_PERSONA,
         "bono_conductor": BONO_CONDUCTOR,
+        "bono_movilizacion_nocturna": BONO_MOVILIZACION_NOCTURNA,
+        "bono_nocturno": BONO_NOCTURNO,
     })
 
 
@@ -680,7 +686,7 @@ def registrar_mi_bono(request, servicio_id):
             registro.tecnico = request.user
             registro.tecnico_nombre = _nombre_usuario(request.user)
             registro.rol = rol
-            registro.regla_bono = 2
+            registro.regla_bono = 3
             try:
                 # La restricción única también protege contra dos envíos simultáneos.
                 with transaction.atomic():
@@ -700,6 +706,10 @@ def registrar_mi_bono(request, servicio_id):
     return render(request, "campo/mi_bono_form.html", {
         "servicio": servicio, "rol": rol, "form": form,
         "valor_bono": BONO_LIDER if rol == FieldServiceBonusClaim.Rol.LIDER else BONO_APOYO,
+        "valor_movilizacion": BONO_MOVILIZACION_PERSONA,
+        "valor_movilizacion_nocturna": BONO_MOVILIZACION_NOCTURNA,
+        "valor_nocturno": BONO_NOCTURNO,
+        "valor_conductor": BONO_CONDUCTOR,
     })
 
 

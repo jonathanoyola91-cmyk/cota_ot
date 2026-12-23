@@ -165,8 +165,8 @@ class FieldServiceBonusClaimForm(forms.ModelForm):
     class Meta:
         model = FieldServiceBonusClaim
         fields = [
-            "fecha", "dia_trabajado_campo", "salida_despues_mediodia", "regreso_despues_6pm",
-            "solo_viaje_traslado", "es_conductor", "alojamiento", "alimentacion", "hidratacion", "lavanderia",
+            "fecha", "dia_trabajado_campo", "solo_viaje_traslado",
+            "movilizacion_nocturna", "aplica_bono_nocturno", "es_conductor", "alojamiento", "alimentacion", "hidratacion", "lavanderia",
             "transporte_personal", "vuelo_ida_aplica", "vuelo_ida_valor",
             "vuelo_regreso_aplica", "vuelo_regreso_valor", "observaciones",
         ]
@@ -187,7 +187,7 @@ class FieldServiceBonusClaimForm(forms.ModelForm):
         trabajo = data.get("dia_trabajado_campo")
         viaje = data.get("solo_viaje_traslado")
         if trabajo and viaje:
-            raise forms.ValidationError("Seleccione trabajo en campo o solo movilización, no ambos. Puede combinar la condición principal con salida, regreso y conductor.")
-        if not trabajo and not viaje:
-            raise forms.ValidationError("Seleccione trabajo en campo o solo movilización.")
+            raise forms.ValidationError("La movilización normal solo aplica cuando no se trabaja en campo. Puedes combinar las demás casillas.")
+        if not any((trabajo, viaje, data.get("movilizacion_nocturna"), data.get("aplica_bono_nocturno"))):
+            raise forms.ValidationError("Seleccione por lo menos una actividad. Conductor es un adicional.")
         return data

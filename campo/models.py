@@ -9,6 +9,8 @@ BONO_LIDER = Decimal("90000")
 BONO_APOYO = Decimal("75000")
 BONO_MOVILIZACION_PERSONA = Decimal("70000")
 BONO_CONDUCTOR = Decimal("10000")
+BONO_MOVILIZACION_NOCTURNA = Decimal("70000")
+BONO_NOCTURNO = Decimal("70000")
 
 
 class FieldService(models.Model):
@@ -668,8 +670,10 @@ class FieldServiceBonusClaim(models.Model):
     regreso_despues_6pm = models.BooleanField(default=False)
     solo_viaje_traslado = models.BooleanField(default=False)
     es_conductor = models.BooleanField("Conductor", default=False)
-    # 1 = cálculo histórico. 2 = movilidad exclusiva + adicional conductor.
-    regla_bono = models.PositiveSmallIntegerField(default=2, editable=False)
+    movilizacion_nocturna = models.BooleanField("Movilización nocturna", default=False)
+    aplica_bono_nocturno = models.BooleanField("Bono nocturno", default=False)
+    # 1 = histórico; 2 = movilidad exclusiva + conductor; 3 = conceptos nocturnos.
+    regla_bono = models.PositiveSmallIntegerField(default=3, editable=False)
     alojamiento = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     alimentacion = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     hidratacion = models.DecimalField(max_digits=14, decimal_places=2, default=0)
@@ -696,6 +700,13 @@ class FieldServiceBonusClaim(models.Model):
                     models.Q(regla_bono=2) & (
                         models.Q(dia_trabajado_campo=True, solo_viaje_traslado=False)
                         | models.Q(dia_trabajado_campo=False, solo_viaje_traslado=True)
+                    )
+                ) | (
+                    models.Q(regla_bono=3)
+                    & ~(models.Q(dia_trabajado_campo=True) & models.Q(solo_viaje_traslado=True))
+                    & (
+                        models.Q(dia_trabajado_campo=True) | models.Q(solo_viaje_traslado=True)
+                        | models.Q(movilizacion_nocturna=True) | models.Q(aplica_bono_nocturno=True)
                     )
                 ),
                 name="bono_condicion_principal_valida",
@@ -724,26 +735,44 @@ class FieldServiceBonusClaim(models.Model):
         return BONO_MOVILIZACION_PERSONA if aplica else Decimal("0.00")
 
     @property
+    def bono_movilizacion_nocturna(self):
+        return BONO_MOVILIZACION_NOCTURNA if self.regla_bono >= 3 and self.movilizacion_nocturna else Decimal("0.00")
+
+    @property
+    def bono_nocturno(self):
+        return BONO_NOCTURNO if self.regla_bono >= 3 and self.aplica_bono_nocturno else Decimal("0.00")
+
+    @property
     def bono_conductor(self):
-        return BONO_CONDUCTOR if self.regla_bono >= 2 and self.es_conductor and (self.bono_campo or self.bono_movilizacion) else Decimal("0.00")
+        aplica = self.bono_campo or self.bono_movilizacion or self.bono_movilizacion_nocturna or self.bono_nocturno
+        return BONO_CONDUCTOR if self.regla_bono >= 2 and self.es_conductor and aplica else Decimal("0.00")
 
     @property
     def clasificacion_texto(self):
         etiquetas = []
-        for flag, etiqueta in (
+        opciones = [
             ("dia_trabajado_campo", "Trabajo en campo"),
-            ("solo_viaje_traslado", "Solo movilización"),
-            ("salida_despues_mediodia", "Salida después del mediodía"),
-            ("regreso_despues_6pm", "Regreso después de las 6 pm"),
-            ("es_conductor", "Conductor"),
-        ):
+            ("solo_viaje_traslado", "Movilización" if self.regla_bono >= 3 else "Solo movilización"),
+        ]
+        if self.regla_bono >= 3:
+            opciones += [
+                ("movilizacion_nocturna", "Movilización nocturna"),
+                ("aplica_bono_nocturno", "Bono nocturno"),
+            ]
+        else:
+            opciones += [
+                ("salida_despues_mediodia", "Salida después del mediodía"),
+                ("regreso_despues_6pm", "Regreso después de las 6 pm"),
+            ]
+        opciones.append(("es_conductor", "Conductor"))
+        for flag, etiqueta in opciones:
             if getattr(self, flag):
                 etiquetas.append(etiqueta)
         return " + ".join(etiquetas) or "Sin clasificación"
 
     @property
     def total_bono(self):
-        return self.bono_campo + self.bono_movilizacion + self.bono_conductor
+        return self.bono_campo + self.bono_movilizacion + self.bono_movilizacion_nocturna + self.bono_nocturno + self.bono_conductor
 
     @property
     def total_vuelos(self):

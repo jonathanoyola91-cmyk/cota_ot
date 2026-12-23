@@ -36,6 +36,8 @@
     <p><strong>Días como líder:</strong> {{ dias_lider }}</p>
     <p><strong>Días como apoyo:</strong> {{ dias_apoyo }}</p>
     <p><strong>Días con movilización:</strong> {{ dias_movilizacion }}</p>
+    <p><strong>Días con movilización nocturna:</strong> {{ dias_movilizacion_nocturna }}</p>
+    <p><strong>Días con bono nocturno:</strong> {{ dias_nocturno }}</p>
     <p><strong>Días con conductor:</strong> {{ dias_conductor }}</p>
     <p><strong>Total bono:</strong> $ {{ total|floatformat:0 }}</p>
 
@@ -52,7 +54,9 @@
                 <th>Rol</th>
                 <th>Clasificación</th>
                 <th>Bono campo</th>
-                <th>Bono movilización</th>
+                <th>Movilización</th>
+                <th>Movilización nocturna</th>
+                <th>Bono nocturno</th>
                 <th>Conductor</th>
                 <th>Origen</th>
                 <th>Total día</th>
@@ -70,13 +74,15 @@
                 <td>{{ item.clasificacion|default:"-" }}</td>
                 <td>$ {{ item.bono_campo|floatformat:0 }}</td>
                 <td>$ {{ item.bono_movilizacion|floatformat:0 }}</td>
+                <td>$ {{ item.bono_movilizacion_nocturna|floatformat:0 }}</td>
+                <td>$ {{ item.bono_nocturno|floatformat:0 }}</td>
                 <td>$ {{ item.bono_conductor|floatformat:0 }}</td>
                 <td>{{ item.fuente }}</td>
                 <td><strong>$ {{ item.total_dia|floatformat:0 }}</strong></td>
             </tr>
             {% empty %}
             <tr>
-                <td colspan="12">No hay registros para este técnico.</td>
+                <td colspan="14">No hay registros para este técnico.</td>
             </tr>
             {% endfor %}
         </tbody>

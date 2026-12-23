@@ -69,11 +69,11 @@ class BonosFlexiblesTests(SimpleTestCase):
         self.assertEqual(registro.total_bono, 160000)
 
     def test_fecha_retroactiva_y_opciones_multiples(self):
-        form = self.form(es_conductor="on", regreso_despues_6pm="on")
+        form = self.form(es_conductor="on", aplica_bono_nocturno="on")
         self.assertTrue(form.is_valid(), form.errors)
         registro = form.save(commit=False)
         self.assertTrue(registro.es_conductor)
-        self.assertTrue(registro.regreso_despues_6pm)
+        self.assertTrue(registro.aplica_bono_nocturno)
         self.assertEqual(registro.fecha, self.hoy - timedelta(days=2))
 
     def test_fecha_futura_no_permitida(self):
@@ -99,10 +99,10 @@ class BonosFlexiblesTests(SimpleTestCase):
         form = self.form(solo_viaje_traslado="on")
         self.assertFalse(form.is_valid())
 
-    def test_viaje_admite_indicadores_y_conductor(self):
-        form = self.form(dia_trabajado_campo="", solo_viaje_traslado="on", salida_despues_mediodia="on", es_conductor="on")
+    def test_viaje_admite_movilizacion_nocturna_y_conductor(self):
+        form = self.form(dia_trabajado_campo="", solo_viaje_traslado="on", movilizacion_nocturna="on", es_conductor="on")
         self.assertTrue(form.is_valid(), form.errors)
-        self.assertTrue(form.cleaned_data["salida_despues_mediodia"])
+        self.assertTrue(form.cleaned_data["movilizacion_nocturna"])
         self.assertTrue(form.cleaned_data["es_conductor"])
 
     def test_conductor_no_es_condicion_principal(self):
@@ -121,3 +121,42 @@ class BonosFlexiblesTests(SimpleTestCase):
         self.assertEqual(resumen["dias_lider"], 1)
         self.assertEqual(resumen["dias_movilizacion"], 1)
         self.assertEqual(resumen["dias_conductor"], 2)
+
+    def test_movilizacion_nocturna_campo(self):
+        registro = FieldServiceBonusClaim(rol="LIDER", movilizacion_nocturna=True)
+        self.assertEqual(registro.bono_movilizacion_nocturna, 70000)
+        self.assertEqual(registro.total_bono, 160000)
+
+    def test_bono_nocturno_apoyo(self):
+        registro = FieldServiceBonusClaim(rol="APOYO", aplica_bono_nocturno=True)
+        self.assertEqual(registro.bono_nocturno, 70000)
+        self.assertEqual(registro.total_bono, 145000)
+
+    def test_lider_dos_bonos_nocturnos_y_conductor(self):
+        registro = FieldServiceBonusClaim(rol="LIDER", movilizacion_nocturna=True, aplica_bono_nocturno=True, es_conductor=True)
+        self.assertEqual(registro.total_bono, 240000)
+
+    def test_movilizacion_dos_bonos_nocturnos_y_conductor(self):
+        registro = FieldServiceBonusClaim(rol="APOYO", dia_trabajado_campo=False, solo_viaje_traslado=True, movilizacion_nocturna=True, aplica_bono_nocturno=True, es_conductor=True)
+        self.assertEqual(registro.total_bono, 220000)
+
+    def test_nocturno_puede_ser_actividad_unica_con_conductor(self):
+        form = self.form(dia_trabajado_campo="", movilizacion_nocturna="on", es_conductor="on")
+        self.assertTrue(form.is_valid(), form.errors)
+        registro = form.save(commit=False)
+        registro.rol = "APOYO"
+        self.assertEqual(registro.total_bono, 80000)
+
+    def test_regla_2_no_reinterpreta_casillas_historicas(self):
+        registro = FieldServiceBonusClaim(rol="LIDER", regla_bono=2, salida_despues_mediodia=True, regreso_despues_6pm=True, es_conductor=True)
+        self.assertEqual(registro.total_bono, 100000)
+        self.assertEqual(registro.bono_movilizacion_nocturna, 0)
+        self.assertEqual(registro.bono_nocturno, 0)
+        self.assertIn("Salida después del mediodía", registro.clasificacion_texto)
+
+    def test_resumen_conceptos_nocturnos(self):
+        filas = [{"rol": "Especialista líder", "bono_campo": 90000, "bono_movilizacion": 0, "bono_movilizacion_nocturna": 70000, "bono_nocturno": 70000, "bono_conductor": 10000, "total_dia": 240000}]
+        resumen = resumen_tecnico(filas)
+        self.assertEqual(resumen["total"], 240000)
+        self.assertEqual(resumen["dias_movilizacion_nocturna"], 1)
+        self.assertEqual(resumen["dias_nocturno"], 1)

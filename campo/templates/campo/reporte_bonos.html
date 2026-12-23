@@ -167,8 +167,16 @@
         </div>
 
         <div class="bonos-card">
-            <small>Días solo movilización / histórica</small>
+            <small>Días movilización</small>
             <strong>{{ total_dias_movilizacion }}</strong>
+        </div>
+        <div class="bonos-card">
+            <small>Días movilización nocturna</small>
+            <strong>{{ total_dias_movilizacion_nocturna }}</strong>
+        </div>
+        <div class="bonos-card">
+            <small>Días bono nocturno</small>
+            <strong>{{ total_dias_nocturno }}</strong>
         </div>
         <div class="bonos-card">
             <small>Días conductor</small>
@@ -182,7 +190,7 @@
 
     <p style="color:#64748b;margin-bottom:18px;">
         Tarifa líder: $ {{ bono_lider|floatformat:0 }} / día ·
-        Tarifa apoyo: $ {{ bono_apoyo|floatformat:0 }} / día · Solo movilización: $ {{ bono_movilizacion|floatformat:0 }} · Conductor: +$ {{ bono_conductor|floatformat:0 }}
+        Tarifa apoyo: $ {{ bono_apoyo|floatformat:0 }} / día · Movilización: $ {{ bono_movilizacion|floatformat:0 }} · Movilización nocturna: $ {{ bono_movilizacion_nocturna|floatformat:0 }} · Bono nocturno: $ {{ bono_nocturno|floatformat:0 }} · Conductor: +$ {{ bono_conductor|floatformat:0 }}
     </p>
 
     {% for tecnico, data in resumen.items %}
@@ -193,7 +201,7 @@
                     <h3>{{ tecnico }}</h3>
                     <p style="color:#64748b;margin-top:6px;">
                         Días líder: <strong>{{ data.dias_lider }}</strong> ·
-                        Días apoyo: <strong>{{ data.dias_apoyo }}</strong> · Movilización: <strong>{{ data.dias_movilizacion }}</strong> · Conductor: <strong>{{ data.dias_conductor }}</strong>
+                        Días apoyo: <strong>{{ data.dias_apoyo }}</strong> · Movilización: <strong>{{ data.dias_movilizacion }}</strong> · Movilización nocturna: <strong>{{ data.dias_movilizacion_nocturna }}</strong> · Bono nocturno: <strong>{{ data.dias_nocturno }}</strong> · Conductor: <strong>{{ data.dias_conductor }}</strong>
                     </p>
                 </div>
 
@@ -223,7 +231,7 @@
                             <th>Clasificación</th>
                             <th>Origen</th>
                             <th>Bono campo</th>
-                            <th>Movilización</th>
+                            <th>Movilización</th><th>Movilización nocturna</th><th>Bono nocturno</th>
                             <th>Conductor</th>
                             <th>Total</th>
                         </tr>
@@ -242,7 +250,9 @@
                                 <td>{{ item.fuente }}</td>
                                 <td>$ {{ item.bono_campo|floatformat:0 }}</td>
                                 <td>$ {{ item.bono_movilizacion|floatformat:0 }}</td>
-                                <td>$ {{ item.bono_conductor|floatformat:0 }}</td>
+                                <td>$ {{ item.bono_movilizacion_nocturna|floatformat:0 }}</td>
+                <td>$ {{ item.bono_nocturno|floatformat:0 }}</td>
+                <td>$ {{ item.bono_conductor|floatformat:0 }}</td>
                                 <td><strong>$ {{ item.total_dia|floatformat:0 }}</strong></td>
                             </tr>
                         {% endfor %}

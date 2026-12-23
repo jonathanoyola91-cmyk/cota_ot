@@ -1,26 +1,6 @@
 {% extends "dashboard/home.html" %}
-{% block page_title %}Mi registro diario de campo<script>
-(function () {
-    const campo = document.getElementById("{{ form.dia_trabajado_campo.id_for_label }}");
-    const viaje = document.getElementById("{{ form.solo_viaje_traslado.id_for_label }}");
-    const conductor = document.getElementById("{{ form.es_conductor.id_for_label }}");
-    const salida = document.getElementById("bono-estimado");
-    const tarifaCampo = {% if rol == "LIDER" %}90000{% else %}75000{% endif %};
-    function calcular() {
-        if (campo.checked === viaje.checked) {
-            salida.textContent = "Selecciona una condición principal";
-            return;
-        }
-        const total = (campo.checked ? tarifaCampo : 70000) + (conductor.checked ? 10000 : 0);
-        salida.textContent = "$ " + new Intl.NumberFormat("es-CO").format(total);
-    }
-    campo.addEventListener("change", function () { if (campo.checked) viaje.checked = false; calcular(); });
-    viaje.addEventListener("change", function () { if (viaje.checked) campo.checked = false; calcular(); });
-    conductor.addEventListener("change", calcular);
-    calcular();
-})();
-</script>
-{% endblock %}
+{% load l10n %}
+{% block page_title %}Mi registro diario de campo{% endblock %}
 {% block content %}
 <style>
 .bono-card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;max-width:1200px}.info{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}.box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px}.checks{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.checks label{border:1px solid #dbeafe;border-radius:10px;padding:10px}.gastos{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:16px}.field label{display:block;font-weight:700;margin-bottom:5px}.form-control{width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:9px}.nota{background:#fff7ed;border:1px solid #fed7aa;padding:10px;border-radius:10px;margin:12px 0}@media(max-width:900px){.info,.checks,.gastos{grid-template-columns:1fr 1fr}}@media(max-width:600px){.info,.checks,.gastos{grid-template-columns:1fr}}
@@ -33,15 +13,15 @@
 {% if form.errors %}<div class="nota" role="alert">{{ form.errors }}</div>{% endif %}
 <div class="field" style="max-width:280px;margin-bottom:16px"><label for="{{ form.fecha.id_for_label }}">Fecha trabajada o de movilización</label>{{ form.fecha }}</div>
 <h3>Clasificación operativa</h3>
-<p>Marca trabajo en campo o solo movilización. Puedes combinarlo con las demás casillas según lo ocurrido.</p>
+<p>Selecciona las actividades realizadas. Puedes marcar varias casillas; la movilización normal solo aplica si no trabajaste en campo ese día.</p>
 <div class="checks">
-<label>{{ form.dia_trabajado_campo }} Trabajo en campo</label>
-<label>{{ form.solo_viaje_traslado }} Solo movilización ($70.000)</label>
-<label>{{ form.salida_despues_mediodia }} Salida después del mediodía</label>
-<label>{{ form.regreso_despues_6pm }} Regreso después de 6 pm</label>
-<label>{{ form.es_conductor }} Conductor (+$10.000)</label>
+<label>{{ form.dia_trabajado_campo }} Trabajo en campo (${{ valor_bono|floatformat:"0g" }})</label>
+<label>{{ form.solo_viaje_traslado }} Movilización (${{ valor_movilizacion|floatformat:"0g" }})</label>
+<label>{{ form.movilizacion_nocturna }} Movilización nocturna (${{ valor_movilizacion_nocturna|floatformat:"0g" }})</label>
+<label>{{ form.aplica_bono_nocturno }} Bono nocturno (${{ valor_nocturno|floatformat:"0g" }})</label>
+<label>{{ form.es_conductor }} Conductor (+${{ valor_conductor|floatformat:"0g" }})</label>
 </div>
-<p>La salida o el regreso no generan un segundo bono de movilización si trabajaste en campo.</p>
+<p>La movilización nocturna y el bono nocturno se suman cuando los seleccionas.</p>
 <div class="box" style="margin-top:12px"><strong>Bono estimado:</strong> <strong id="bono-estimado" aria-live="polite">—</strong></div>
 <h3 style="margin-top:20px">Mis gastos del día</h3><div class="gastos">
 <div class="field"><label>Alojamiento</label>{{ form.alojamiento }}</div><div class="field"><label>Alimentación</label>{{ form.alimentacion }}</div><div class="field"><label>Hidratación</label>{{ form.hidratacion }}</div><div class="field"><label>Lavandería</label>{{ form.lavanderia }}</div>
@@ -52,20 +32,32 @@
 (function () {
     const campo = document.getElementById("{{ form.dia_trabajado_campo.id_for_label }}");
     const viaje = document.getElementById("{{ form.solo_viaje_traslado.id_for_label }}");
+    const viajeNoche = document.getElementById("{{ form.movilizacion_nocturna.id_for_label }}");
+    const bonoNoche = document.getElementById("{{ form.aplica_bono_nocturno.id_for_label }}");
     const conductor = document.getElementById("{{ form.es_conductor.id_for_label }}");
     const salida = document.getElementById("bono-estimado");
-    const tarifaCampo = {% if rol == "LIDER" %}90000{% else %}75000{% endif %};
+    const tarifaCampo = {{ valor_bono|unlocalize }};
+    const tarifaMovilizacion = {{ valor_movilizacion|unlocalize }};
+    const tarifaMovilizacionNocturna = {{ valor_movilizacion_nocturna|unlocalize }};
+    const tarifaNocturno = {{ valor_nocturno|unlocalize }};
+    const tarifaConductor = {{ valor_conductor|unlocalize }};
     function calcular() {
-        if (campo.checked === viaje.checked) {
-            salida.textContent = "Selecciona una condición principal";
+        if (campo.checked && viaje.checked) {
+            salida.textContent = "Movilización normal no aplica con trabajo en campo";
             return;
         }
-        const total = (campo.checked ? tarifaCampo : 70000) + (conductor.checked ? 10000 : 0);
+        const base = (campo.checked ? tarifaCampo : 0) + (viaje.checked ? tarifaMovilizacion : 0) +
+                     (viajeNoche.checked ? tarifaMovilizacionNocturna : 0) + (bonoNoche.checked ? tarifaNocturno : 0);
+        if (!base) {
+            salida.textContent = "Selecciona una actividad";
+            return;
+        }
+        const total = base + (conductor.checked ? tarifaConductor : 0);
         salida.textContent = "$ " + new Intl.NumberFormat("es-CO").format(total);
     }
     campo.addEventListener("change", function () { if (campo.checked) viaje.checked = false; calcular(); });
     viaje.addEventListener("change", function () { if (viaje.checked) campo.checked = false; calcular(); });
-    conductor.addEventListener("change", calcular);
+    [viajeNoche, bonoNoche, conductor].forEach(el => el.addEventListener("change", calcular));
     calcular();
 })();
 </script>
