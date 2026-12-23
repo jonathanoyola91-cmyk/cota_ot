@@ -8,6 +8,7 @@ from django.utils import timezone
 BONO_LIDER = Decimal("90000")
 BONO_APOYO = Decimal("75000")
 BONO_MOVILIZACION_PERSONA = Decimal("70000")
+BONO_CONDUCTOR = Decimal("10000")
 
 
 class FieldService(models.Model):
@@ -109,10 +110,8 @@ class FieldService(models.Model):
 
     @property
     def total_bonos(self):
-        total = Decimal("0.00")
-        for gasto in self.gastos.all():
-            total += gasto.total_bonos
-        return total
+        from .liquidacion import filas_bonos
+        return sum((fila["total_dia"] for fila in filas_bonos(servicio_id=self.pk)), Decimal("0.00")) if self.pk else Decimal("0.00")
 
     @property
     def total_dias(self):
@@ -121,11 +120,14 @@ class FieldService(models.Model):
     @property
     def cantidad_tecnicos_asignados(self):
         cantidad = 0
-        if self.especialista_lider:
+        if self.especialista_lider or self.especialista_lider_usuario_id:
             cantidad += 1
         if self.pk:
-            cantidad += self.especialistas_apoyo_usuarios.count()
-        elif self.especialista_apoyo_usuario_id:
+            apoyos = self.especialistas_apoyo_usuarios.exclude(pk=self.especialista_lider_usuario_id)
+            cantidad += apoyos.count()
+            if self.especialista_apoyo_usuario_id and self.especialista_apoyo_usuario_id != self.especialista_lider_usuario_id and not apoyos.filter(pk=self.especialista_apoyo_usuario_id).exists():
+                cantidad += 1
+        elif self.especialista_apoyo_usuario_id or self.especialista_apoyo:
             cantidad += 1
         return cantidad
 
@@ -149,6 +151,9 @@ class FieldServiceDailyExpense(models.Model):
 
     fecha = models.DateField(default=timezone.localdate)
     dia_numero = models.PositiveIntegerField(default=1)
+
+    # Los reportes de actividad nuevos no liquidan bonos por sí solos.
+    bonos_individuales = models.BooleanField(default=True, editable=False)
 
     # Actividades: reporte técnico/preliminar para cliente, sin costos.
     actividades = models.TextField(
@@ -279,6 +284,8 @@ class FieldServiceDailyExpense(models.Model):
 
     @property
     def aplica_bono_campo(self):
+        if self.bonos_individuales:
+            return False
         if self._tiene_detalle_personas():
             return self.detalle_personas.filter(dia_trabajado_campo=True).exists()
 
@@ -290,6 +297,8 @@ class FieldServiceDailyExpense(models.Model):
 
     @property
     def aplica_bono_movilizacion(self):
+        if self.bonos_individuales:
+            return False
         if self._tiene_detalle_personas():
             return self.detalle_personas.filter(
                 models.Q(salida_despues_mediodia=True)
@@ -305,6 +314,8 @@ class FieldServiceDailyExpense(models.Model):
 
     @property
     def bono_lider(self):
+        if self.bonos_individuales:
+            return Decimal("0.00")
         if self._tiene_detalle_personas():
             if not self.servicio.especialista_lider:
                 return Decimal("0.00")
@@ -324,6 +335,8 @@ class FieldServiceDailyExpense(models.Model):
 
     @property
     def bono_apoyo(self):
+        if self.bonos_individuales:
+            return Decimal("0.00")
         if self._tiene_detalle_personas():
             if not self.servicio.especialista_apoyo:
                 return Decimal("0.00")
@@ -343,6 +356,8 @@ class FieldServiceDailyExpense(models.Model):
 
     @property
     def bono_campo_total(self):
+        if self.bonos_individuales:
+            return Decimal("0.00")
         if self._tiene_detalle_personas():
             total = Decimal("0.00")
             for linea in self.detalle_personas.all():
@@ -353,6 +368,8 @@ class FieldServiceDailyExpense(models.Model):
 
     @property
     def bono_movilizacion_total(self):
+        if self.bonos_individuales:
+            return Decimal("0.00")
         if self._tiene_detalle_personas():
             total = Decimal("0.00")
             for linea in self.detalle_personas.all():
@@ -650,6 +667,9 @@ class FieldServiceBonusClaim(models.Model):
     salida_despues_mediodia = models.BooleanField(default=False)
     regreso_despues_6pm = models.BooleanField(default=False)
     solo_viaje_traslado = models.BooleanField(default=False)
+    es_conductor = models.BooleanField("Conductor", default=False)
+    # 1 = cálculo histórico. 2 = movilidad exclusiva + adicional conductor.
+    regla_bono = models.PositiveSmallIntegerField(default=2, editable=False)
     alojamiento = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     alimentacion = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     hidratacion = models.DecimalField(max_digits=14, decimal_places=2, default=0)
@@ -669,10 +689,21 @@ class FieldServiceBonusClaim(models.Model):
 
     class Meta:
         ordering = ["-fecha", "-id"]
-        constraints = [models.UniqueConstraint(fields=["servicio", "tecnico", "fecha"], name="uniq_bono_tecnico_servicio_fecha")]
+        constraints = [
+            models.UniqueConstraint(fields=["servicio", "tecnico", "fecha"], name="uniq_bono_tecnico_servicio_fecha"),
+            models.CheckConstraint(
+                condition=models.Q(regla_bono=1) | (
+                    models.Q(regla_bono=2) & (
+                        models.Q(dia_trabajado_campo=True, solo_viaje_traslado=False)
+                        | models.Q(dia_trabajado_campo=False, solo_viaje_traslado=True)
+                    )
+                ),
+                name="bono_condicion_principal_valida",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
-        if self.solo_viaje_traslado:
+        if self.regla_bono == 1 and self.solo_viaje_traslado:
             self.dia_trabajado_campo = False
             self.salida_despues_mediodia = False
             self.regreso_despues_6pm = False
@@ -686,13 +717,33 @@ class FieldServiceBonusClaim(models.Model):
 
     @property
     def bono_movilizacion(self):
-        if self.salida_despues_mediodia or self.regreso_despues_6pm or self.solo_viaje_traslado:
-            return BONO_MOVILIZACION_PERSONA
-        return Decimal("0.00")
+        if self.regla_bono == 1:
+            aplica = self.salida_despues_mediodia or self.regreso_despues_6pm or self.solo_viaje_traslado
+        else:
+            aplica = self.solo_viaje_traslado and not self.dia_trabajado_campo
+        return BONO_MOVILIZACION_PERSONA if aplica else Decimal("0.00")
+
+    @property
+    def bono_conductor(self):
+        return BONO_CONDUCTOR if self.regla_bono >= 2 and self.es_conductor and (self.bono_campo or self.bono_movilizacion) else Decimal("0.00")
+
+    @property
+    def clasificacion_texto(self):
+        etiquetas = []
+        for flag, etiqueta in (
+            ("dia_trabajado_campo", "Trabajo en campo"),
+            ("solo_viaje_traslado", "Solo movilización"),
+            ("salida_despues_mediodia", "Salida después del mediodía"),
+            ("regreso_despues_6pm", "Regreso después de las 6 pm"),
+            ("es_conductor", "Conductor"),
+        ):
+            if getattr(self, flag):
+                etiquetas.append(etiqueta)
+        return " + ".join(etiquetas) or "Sin clasificación"
 
     @property
     def total_bono(self):
-        return self.bono_campo + self.bono_movilizacion
+        return self.bono_campo + self.bono_movilizacion + self.bono_conductor
 
     @property
     def total_vuelos(self):

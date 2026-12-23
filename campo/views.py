@@ -3,16 +3,19 @@ from decimal import Decimal
 from datetime import date
 
 from django.contrib import messages
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.contrib.auth.decorators import login_required
+from django.core.paginator import Paginator
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from core.roles import tiene_rol
-from .forms import AsignarTecnicosForm, FieldServiceDailyExpenseForm, FieldServiceBonusClaimForm
+from .forms import AsignarTecnicosForm, FieldServiceDailyExpenseForm, FieldServiceBonusClaimForm, fecha_maxima_servicio
+from .liquidacion import filas_bonos, resumen_tecnico
 from .models import (
     BONO_APOYO,
+    BONO_CONDUCTOR,
     BONO_LIDER,
     BONO_MOVILIZACION_PERSONA,
     FieldService,
@@ -301,26 +304,6 @@ def _sincronizar_campos_legados_bonos(gasto, detalle):
     ])
 
 
-def _bono_campo_persona(servicio, persona, dia_trabajado_campo):
-    if not dia_trabajado_campo:
-        return Decimal("0.00")
-
-    if persona == servicio.especialista_lider:
-        return BONO_LIDER
-
-    if persona == servicio.especialista_apoyo:
-        return BONO_APOYO
-
-    return Decimal("0.00")
-
-
-def _bono_movilizacion_persona(salida_despues_mediodia, regreso_despues_6pm, solo_viaje_traslado):
-    if salida_despues_mediodia or regreso_despues_6pm or solo_viaje_traslado:
-        return BONO_MOVILIZACION_PERSONA
-
-    return Decimal("0.00")
-
-
 @login_required
 def reporte_bonos_empleado(request):
     if not _puede_ver_gastos(request.user):
@@ -330,129 +313,14 @@ def reporte_bonos_empleado(request):
     tecnico = request.GET.get("tecnico")
     fecha_inicio = _parse_fecha(request.GET.get("fecha_inicio"))
     fecha_fin = _parse_fecha(request.GET.get("fecha_fin"))
-
-    if not tecnico or not fecha_inicio or not fecha_fin:
-        messages.error(request, "Faltan datos para generar el reporte.")
+    if not tecnico or not fecha_inicio or not fecha_fin or fecha_inicio > fecha_fin:
+        messages.error(request, "Faltan datos válidos para generar el reporte.")
         return redirect("campo:reporte_bonos")
 
-    gastos = (
-        FieldServiceDailyExpense.objects
-        .select_related("servicio", "servicio__paw")
-        .prefetch_related("detalle_personas")
-        .filter(fecha__range=[fecha_inicio, fecha_fin])
-        .order_by("fecha", "servicio__paw__numero_paw", "dia_numero")
-    )
-
-    detalle = []
-    total = Decimal("0")
-    dias_lider = 0
-    dias_apoyo = 0
-    dias_movilizacion = 0
-
-    for gasto in gastos:
-        servicio = gasto.servicio
-        paw = servicio.paw
-
-        lineas = list(gasto.detalle_personas.all())
-
-        if lineas:
-            for linea in lineas:
-                if linea.persona != tecnico:
-                    continue
-
-                es_lider = servicio.especialista_lider == tecnico
-                es_apoyo = servicio.especialista_apoyo == tecnico
-
-                rol = "Técnico"
-                if es_lider:
-                    rol = "Especialista líder"
-                elif es_apoyo:
-                    rol = "Especialista apoyo"
-
-                bono_campo = _bono_campo_persona(servicio, tecnico, linea.dia_trabajado_campo)
-                bono_movilizacion = _bono_movilizacion_persona(linea.salida_despues_mediodia, linea.regreso_despues_6pm, linea.solo_viaje_traslado)
-
-                if bono_campo > 0:
-                    if es_lider:
-                        dias_lider += 1
-                    elif es_apoyo:
-                        dias_apoyo += 1
-
-                if bono_movilizacion > 0:
-                    dias_movilizacion += 1
-
-                total_dia = bono_campo + bono_movilizacion
-
-                if total_dia <= 0:
-                    continue
-
-                detalle.append({
-                    "fecha": gasto.fecha,
-                    "dia": gasto.dia_numero,
-                    "paw": paw.numero_paw,
-                    "nombre": paw.nombre_paw,
-                    "campo": paw.campo,
-                    "rol": rol,
-                    "clasificacion": linea.clasificacion_texto,
-                    "bono_campo": bono_campo,
-                    "bono_movilizacion": bono_movilizacion,
-                    "total_dia": total_dia,
-                })
-
-                total += total_dia
-
-            continue
-
-        es_lider = servicio.especialista_lider == tecnico
-        es_apoyo = servicio.especialista_apoyo == tecnico
-
-        if not es_lider and not es_apoyo:
-            continue
-
-        rol = "Especialista líder" if es_lider else "Especialista apoyo"
-        bono_campo = Decimal("0")
-        bono_movilizacion = Decimal("0")
-
-        if es_lider and gasto.bono_lider > 0:
-            bono_campo = Decimal(gasto.bono_lider or 0)
-            dias_lider += 1
-
-        if es_apoyo and gasto.bono_apoyo > 0:
-            bono_campo = Decimal(gasto.bono_apoyo or 0)
-            dias_apoyo += 1
-
-        if gasto.aplica_bono_movilizacion:
-            bono_movilizacion = BONO_MOVILIZACION_PERSONA
-            dias_movilizacion += 1
-
-        total_dia = bono_campo + bono_movilizacion
-
-        # Si el técnico está asignado, pero ese día no tiene bono de campo ni movilización, no se lista.
-        if total_dia <= 0:
-            continue
-
-        detalle.append({
-            "fecha": gasto.fecha,
-            "dia": gasto.dia_numero,
-            "paw": paw.numero_paw,
-            "nombre": paw.nombre_paw,
-            "campo": paw.campo,
-            "rol": rol,
-            "clasificacion": "Registro anterior",
-            "bono_campo": bono_campo,
-            "bono_movilizacion": bono_movilizacion,
-            "total_dia": total_dia,
-        })
-
-        total += total_dia
-
+    filas = [fila for fila in filas_bonos(fecha_inicio, fecha_fin) if fila["tecnico"] == tecnico]
     return render(request, "campo/reporte_bonos_empleado.html", {
         "tecnico": tecnico,
-        "detalle": detalle,
-        "total": total,
-        "dias_lider": dias_lider,
-        "dias_apoyo": dias_apoyo,
-        "dias_movilizacion": dias_movilizacion,
+        **resumen_tecnico(filas),
         "fecha_inicio": fecha_inicio,
         "fecha_fin": fecha_fin,
     })
@@ -487,7 +355,8 @@ def dashboard_campo(request):
     mis_servicios_bono = servicios_abiertos.filter(
         models.Q(especialista_lider_usuario=request.user)
         | models.Q(especialista_apoyo_usuario=request.user)
-    ).count()
+        | models.Q(especialistas_apoyo_usuarios=request.user)
+    ).distinct().count()
 
     return render(request, "campo/dashboard.html", {
         "servicios": servicios_base,
@@ -566,27 +435,33 @@ def crear_gasto_diario(request, servicio_id):
     hoy = timezone.localdate()
     if request.method == "POST":
         post = request.POST.copy()
-        post["fecha"] = hoy.isoformat()
         post["dia_numero"] = str(_siguiente_dia(servicio))
-        form = FieldServiceDailyExpenseForm(post)
+        form = FieldServiceDailyExpenseForm(post, servicio=servicio)
         if form.is_valid():
-            gasto = form.save(commit=False)
-            gasto.servicio = servicio
-            gasto.registrado_por = request.user
-            gasto.fecha = hoy
-            gasto.dia_numero = _siguiente_dia(servicio)
-            gasto.personas = servicio.cantidad_tecnicos_asignados or gasto.personas or 1
-            gasto.save()
-            messages.success(request, "Reporte de actividades del día guardado correctamente.")
-            return redirect("campo:detalle_servicio", servicio_id=servicio.id)
+            with transaction.atomic():
+                servicio = FieldService.objects.select_for_update().get(pk=servicio.pk)
+                fecha = form.cleaned_data["fecha"]
+                if servicio.estado == FieldService.Estado.FINALIZADO:
+                    form.add_error(None, "El servicio ya fue finalizado.")
+                elif servicio.gastos.filter(fecha=fecha).exists():
+                    form.add_error("fecha", "Ya existe un reporte de actividades para esta fecha. Edítelo desde el servicio.")
+                else:
+                    gasto = form.save(commit=False)
+                    gasto.servicio = servicio
+                    gasto.registrado_por = request.user
+                    gasto.dia_numero = _siguiente_dia(servicio)
+                    gasto.personas = servicio.cantidad_tecnicos_asignados or gasto.personas or 1
+                    gasto.bonos_individuales = True
+                    gasto.save()
+                    messages.success(request, "Reporte de actividades del día guardado correctamente.")
+                    return redirect("campo:detalle_servicio", servicio_id=servicio.id)
     else:
         cantidad_inicial = servicio.cantidad_tecnicos_asignados or 1
-        form = FieldServiceDailyExpenseForm(initial={
+        form = FieldServiceDailyExpenseForm(servicio=servicio, initial={
             "dia_numero": _siguiente_dia(servicio),
             "fecha": hoy,
             "personas": cantidad_inicial,
         })
-    form.fields["fecha"].disabled = True
     form.fields["dia_numero"].disabled = True
     detalle_personas = []
 
@@ -722,189 +597,38 @@ def reporte_gastos(request, servicio_id):
 
 @login_required
 def reporte_bonos(request):
-    """
-    Reporte interno de bonos de técnicos por corte.
-
-    Reglas:
-    - Corte estándar del 28 al 27.
-    - Si el gasto diario tiene detalle por persona, liquida por cada técnico.
-    - Si el gasto diario es antiguo y no tiene detalle, conserva la lógica anterior.
-    - Los costos operativos como transporte comunidad, vuelos y gastos adicionales quedan separados.
-    """
     if not _puede_ver_gastos(request.user):
         messages.error(request, "No tienes acceso al reporte de bonos.")
         return redirect("/")
 
-    hoy = timezone.localdate()
-    fecha_inicio_default, fecha_fin_default = _periodo_corte_27(hoy)
-
+    fecha_inicio_default, fecha_fin_default = _periodo_corte_27(timezone.localdate())
     fecha_inicio = _parse_fecha(request.GET.get("fecha_inicio")) or fecha_inicio_default
     fecha_fin = _parse_fecha(request.GET.get("fecha_fin")) or fecha_fin_default
-
     if fecha_inicio > fecha_fin:
         messages.error(request, "La fecha inicial no puede ser mayor que la fecha final.")
         fecha_inicio, fecha_fin = fecha_inicio_default, fecha_fin_default
 
-    gastos = (
-        FieldServiceDailyExpense.objects
-        .select_related("servicio", "servicio__paw")
-        .prefetch_related("detalle_personas")
-        .filter(fecha__range=[fecha_inicio, fecha_fin])
-        .order_by("fecha", "servicio__paw__numero_paw", "dia_numero")
-    )
-
-    resumen = defaultdict(lambda: {
-        "dias_lider": 0,
-        "dias_apoyo": 0,
-        "dias_movilizacion": 0,
-        "total": Decimal("0"),
-        "detalle": [],
-    })
-
-    total_general = Decimal("0")
-    total_dias_lider = 0
-    total_dias_apoyo = 0
-    total_dias_movilizacion = 0
-
-    for gasto in gastos:
-        servicio = gasto.servicio
-        paw = servicio.paw
-        lineas = list(gasto.detalle_personas.all())
-
-        if lineas:
-            for linea in lineas:
-                tecnico = linea.persona
-
-                if not tecnico:
-                    continue
-
-                bono_campo = _bono_campo_persona(servicio, tecnico, linea.dia_trabajado_campo)
-                bono_movilizacion = _bono_movilizacion_persona(linea.salida_despues_mediodia, linea.regreso_despues_6pm, linea.solo_viaje_traslado)
-
-                if bono_campo <= 0 and bono_movilizacion <= 0:
-                    continue
-
-                rol = "Técnico"
-                concepto = linea.clasificacion_texto
-
-                if tecnico == servicio.especialista_lider:
-                    rol = "Especialista líder"
-                    if bono_campo > 0:
-                        resumen[tecnico]["dias_lider"] += 1
-                        total_dias_lider += 1
-
-                elif tecnico == servicio.especialista_apoyo:
-                    rol = "Especialista apoyo"
-                    if bono_campo > 0:
-                        resumen[tecnico]["dias_apoyo"] += 1
-                        total_dias_apoyo += 1
-
-                if bono_movilizacion > 0:
-                    resumen[tecnico]["dias_movilizacion"] += 1
-                    total_dias_movilizacion += 1
-
-                if bono_campo > 0:
-                    resumen[tecnico]["total"] += bono_campo
-                    resumen[tecnico]["detalle"].append({
-                        "fecha": gasto.fecha,
-                        "dia": gasto.dia_numero,
-                        "paw": paw.numero_paw,
-                        "nombre": paw.nombre_paw,
-                        "campo": paw.campo,
-                        "rol": rol,
-                        "concepto": f"Bono campo - {concepto}",
-                        "valor": bono_campo,
-                    })
-                    total_general += bono_campo
-
-                if bono_movilizacion > 0:
-                    resumen[tecnico]["total"] += bono_movilizacion
-                    resumen[tecnico]["detalle"].append({
-                        "fecha": gasto.fecha,
-                        "dia": gasto.dia_numero,
-                        "paw": paw.numero_paw,
-                        "nombre": paw.nombre_paw,
-                        "campo": paw.campo,
-                        "rol": "Movilización",
-                        "concepto": f"Bono movilización - {concepto}",
-                        "valor": bono_movilizacion,
-                    })
-                    total_general += bono_movilizacion
-
-            continue
-
-        # Lógica anterior para registros que no tengan detalle individual.
-        if servicio.especialista_lider and gasto.bono_lider > 0:
-            tecnico = servicio.especialista_lider
-            resumen[tecnico]["dias_lider"] += 1
-            resumen[tecnico]["total"] += gasto.bono_lider
-            resumen[tecnico]["detalle"].append({
-                "fecha": gasto.fecha,
-                "dia": gasto.dia_numero,
-                "paw": paw.numero_paw,
-                "nombre": paw.nombre_paw,
-                "campo": paw.campo,
-                "rol": "Especialista líder",
-                "concepto": "Bono campo líder",
-                "valor": gasto.bono_lider,
-            })
-
-            total_general += gasto.bono_lider
-            total_dias_lider += 1
-
-        if servicio.especialista_apoyo and gasto.bono_apoyo > 0:
-            tecnico = servicio.especialista_apoyo
-            resumen[tecnico]["dias_apoyo"] += 1
-            resumen[tecnico]["total"] += gasto.bono_apoyo
-            resumen[tecnico]["detalle"].append({
-                "fecha": gasto.fecha,
-                "dia": gasto.dia_numero,
-                "paw": paw.numero_paw,
-                "nombre": paw.nombre_paw,
-                "campo": paw.campo,
-                "rol": "Especialista apoyo",
-                "concepto": "Bono campo apoyo",
-                "valor": gasto.bono_apoyo,
-            })
-
-            total_general += gasto.bono_apoyo
-            total_dias_apoyo += 1
-
-        if gasto.aplica_bono_movilizacion:
-            for tecnico in [servicio.especialista_lider, servicio.especialista_apoyo]:
-                if not tecnico:
-                    continue
-
-                resumen[tecnico]["dias_movilizacion"] += 1
-                resumen[tecnico]["total"] += BONO_MOVILIZACION_PERSONA
-                resumen[tecnico]["detalle"].append({
-                    "fecha": gasto.fecha,
-                    "dia": gasto.dia_numero,
-                    "paw": paw.numero_paw,
-                    "nombre": paw.nombre_paw,
-                    "campo": paw.campo,
-                    "rol": "Movilización",
-                    "concepto": "Bono movilización",
-                    "valor": BONO_MOVILIZACION_PERSONA,
-                })
-
-                total_general += BONO_MOVILIZACION_PERSONA
-                total_dias_movilizacion += 1
-
-    resumen_ordenado = dict(sorted(resumen.items(), key=lambda item: item[0]))
-
+    filas = filas_bonos(fecha_inicio, fecha_fin)
+    por_tecnico = defaultdict(list)
+    for fila in filas:
+        por_tecnico[fila["tecnico"]].append(fila)
+    resumen = {tecnico: resumen_tecnico(items) for tecnico, items in sorted(por_tecnico.items())}
+    total = resumen_tecnico(filas)
     return render(request, "campo/reporte_bonos.html", {
-        "resumen": resumen_ordenado,
+        "resumen": resumen,
         "fecha_inicio": fecha_inicio,
         "fecha_fin": fecha_fin,
-        "total_general": total_general,
-        "total_dias_lider": total_dias_lider,
-        "total_dias_apoyo": total_dias_apoyo,
-        "total_dias_movilizacion": total_dias_movilizacion,
+        "total_general": total["total"],
+        "total_dias_lider": total["dias_lider"],
+        "total_dias_apoyo": total["dias_apoyo"],
+        "total_dias_movilizacion": total["dias_movilizacion"],
+        "total_dias_conductor": total["dias_conductor"],
         "bono_lider": BONO_LIDER,
         "bono_apoyo": BONO_APOYO,
         "bono_movilizacion": BONO_MOVILIZACION_PERSONA,
+        "bono_conductor": BONO_CONDUCTOR,
     })
+
 
 def _nombre_usuario(user):
     return (user.get_full_name() or user.username or "").strip()
@@ -913,7 +637,7 @@ def _nombre_usuario(user):
 def _rol_usuario_en_servicio(user, servicio):
     if servicio.especialista_lider_usuario_id == user.id:
         return FieldServiceBonusClaim.Rol.LIDER
-    if servicio.especialistas_apoyo_usuarios.filter(id=user.id).exists():
+    if servicio.especialista_apoyo_usuario_id == user.id or servicio.especialistas_apoyo_usuarios.filter(id=user.id).exists():
         return FieldServiceBonusClaim.Rol.APOYO
     return None
 
@@ -922,47 +646,61 @@ def _rol_usuario_en_servicio(user, servicio):
 def mis_bonos(request):
     servicios = FieldService.objects.select_related(
         "paw", "especialista_lider_usuario"
-    ).prefetch_related("especialistas_apoyo_usuarios").filter(estado=FieldService.Estado.EN_CURSO).filter(
+    ).prefetch_related("especialistas_apoyo_usuarios").filter(
+        models.Q(estado=FieldService.Estado.EN_CURSO)
+        | models.Q(estado=FieldService.Estado.FINALIZADO, fecha_fin__isnull=False)
+    ).filter(
         models.Q(especialista_lider_usuario=request.user)
+        | models.Q(especialista_apoyo_usuario=request.user)
         | models.Q(especialistas_apoyo_usuarios=request.user)
-    ).distinct().order_by("-actualizado_en")
+    ).distinct().order_by("estado", "-actualizado_en")
     for servicio in servicios:
         servicio.rol_usuario = _rol_usuario_en_servicio(request.user, servicio)
-    registros = FieldServiceBonusClaim.objects.select_related("servicio__paw").filter(tecnico=request.user)[:100]
+    registros = FieldServiceBonusClaim.objects.select_related("servicio__paw").filter(tecnico=request.user).order_by("-creado_en", "-id")[:100]
     return render(request, "campo/mis_bonos.html", {"servicios": servicios, "registros": registros, "bono_lider": BONO_LIDER, "bono_apoyo": BONO_APOYO})
 
 
 @login_required
 def registrar_mi_bono(request, servicio_id):
-    servicio = get_object_or_404(FieldService.objects.select_related("paw", "especialista_lider_usuario").prefetch_related("especialistas_apoyo_usuarios"), id=servicio_id, estado=FieldService.Estado.EN_CURSO)
+    servicio = get_object_or_404(FieldService.objects.select_related("paw", "especialista_lider_usuario").prefetch_related("especialistas_apoyo_usuarios"), id=servicio_id)
     rol = _rol_usuario_en_servicio(request.user, servicio)
     if not rol:
         messages.error(request, "Este PAW no está asignado a tu usuario como líder ni como apoyo.")
         return redirect("campo:mis_bonos")
-
-    fecha = timezone.localdate()
-    dia_habilitado = FieldServiceDailyExpense.objects.filter(servicio=servicio, fecha=fecha).exists()
+    if servicio.estado == FieldService.Estado.FINALIZADO and not servicio.fecha_fin:
+        messages.error(request, "El PAW finalizado no tiene fecha de cierre. Consulte a Administración.")
+        return redirect("campo:mis_bonos")
 
     if request.method == "POST":
-        form = FieldServiceBonusClaimForm(request.POST)
-        if not dia_habilitado:
-            form.add_error(None, "El especialista líder todavía no ha registrado el día de hoy. Cuando registre la actividad del día se habilitará tu bono y tus gastos personales.")
-        elif form.is_valid():
-            if FieldServiceBonusClaim.objects.filter(servicio=servicio, tecnico=request.user, fecha=fecha).exists():
-                form.add_error(None, "Ya registraste tu día de hoy para este PAW.")
+        form = FieldServiceBonusClaimForm(request.POST, servicio=servicio)
+        if form.is_valid():
+            fecha = form.cleaned_data["fecha"]
+            registro = form.save(commit=False)
+            registro.servicio = servicio
+            registro.tecnico = request.user
+            registro.tecnico_nombre = _nombre_usuario(request.user)
+            registro.rol = rol
+            registro.regla_bono = 2
+            try:
+                # La restricción única también protege contra dos envíos simultáneos.
+                with transaction.atomic():
+                    registro.save()
+            except IntegrityError:
+                if FieldServiceBonusClaim.objects.filter(servicio=servicio, tecnico=request.user, fecha=fecha).exists():
+                    form.add_error("fecha", "Ya registraste un bono para esta fecha y PAW.")
+                else:
+                    raise
             else:
-                registro = form.save(commit=False)
-                registro.servicio = servicio
-                registro.tecnico = request.user
-                registro.tecnico_nombre = _nombre_usuario(request.user)
-                registro.rol = rol
-                registro.fecha = fecha
-                registro.save()
-                messages.success(request, "Tu registro de hoy quedó guardado y pendiente de validación.")
+                messages.success(request, "Tu registro quedó guardado y pendiente de validación.")
                 return redirect("campo:mis_bonos")
     else:
-        form = FieldServiceBonusClaimForm(initial={"dia_trabajado_campo": True})
-    return render(request, "campo/mi_bono_form.html", {"servicio": servicio, "rol": rol, "form": form, "fecha_hoy": fecha, "dia_habilitado": dia_habilitado, "valor_bono": BONO_LIDER if rol == FieldServiceBonusClaim.Rol.LIDER else BONO_APOYO})
+        form = FieldServiceBonusClaimForm(servicio=servicio, initial={
+            "fecha": fecha_maxima_servicio(servicio), "dia_trabajado_campo": True,
+        })
+    return render(request, "campo/mi_bono_form.html", {
+        "servicio": servicio, "rol": rol, "form": form,
+        "valor_bono": BONO_LIDER if rol == FieldServiceBonusClaim.Rol.LIDER else BONO_APOYO,
+    })
 
 
 @login_required
@@ -970,8 +708,15 @@ def validar_bonos_tecnicos(request):
     if not _puede_ver_gastos(request.user):
         messages.error(request, "No tienes acceso a la validación de bonos.")
         return redirect("campo:dashboard")
-    registros = FieldServiceBonusClaim.objects.select_related("servicio__paw", "tecnico", "validado_por").all()[:300]
-    return render(request, "campo/validar_bonos.html", {"registros": registros})
+    registros = FieldServiceBonusClaim.objects.select_related("servicio__paw", "tecnico", "validado_por").annotate(
+        prioridad=models.Case(
+            models.When(estado=FieldServiceBonusClaim.Estado.PENDIENTE, then=models.Value(0)),
+            default=models.Value(1),
+            output_field=models.IntegerField(),
+        )
+    ).order_by("prioridad", "-creado_en", "-id")
+    pagina = Paginator(registros, 50).get_page(request.GET.get("page"))
+    return render(request, "campo/validar_bonos.html", {"registros": pagina.object_list, "pagina": pagina})
 
 
 @require_POST

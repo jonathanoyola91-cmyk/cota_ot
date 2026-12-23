@@ -26,6 +26,6 @@ class FieldServiceDailyExpenseAdmin(admin.ModelAdmin):
 
 @admin.register(FieldServiceBonusClaim)
 class FieldServiceBonusClaimAdmin(admin.ModelAdmin):
-    list_display = ["fecha", "servicio", "tecnico_nombre", "rol", "estado"]
-    list_filter = ["estado", "rol", "fecha"]
+    list_display = ["fecha", "servicio", "tecnico_nombre", "rol", "es_conductor", "total_bono", "estado"]
+    list_filter = ["estado", "rol", "es_conductor", "fecha"]
     search_fields = ["tecnico_nombre", "servicio__paw__numero_paw"]

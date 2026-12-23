@@ -7,7 +7,7 @@
 <div class="campo-form-card">
 <h2>{% if modo == "editar" %}Editar registro diario{% else %}Registrar día de servicio{% endif %}</h2>
 <p>PAW <strong>{{ servicio.paw.numero_paw }}</strong> · {{ servicio.paw.nombre_paw }}</p>
-<div class="note">Este registro corresponde a la actividad general del servicio. Los bonos, viáticos, alojamiento, alimentación, lavandería, vuelos y demás gastos personales los registra cada técnico desde <strong>Mis bonos</strong>.</div>
+<div class="note">Este registro corresponde a la actividad general del servicio. Los bonos, viáticos, alojamiento, alimentación, lavandería, vuelos y demás gastos personales los registra cada técnico desde <strong>Mis bonos</strong>, sin depender de este reporte. {% if modo != "editar" %}Puedes seleccionar una fecha anterior del periodo del PAW.{% endif %}</div>
 <form method="post">{% csrf_token %}{{ form.non_field_errors }}
 <div class="campo-grid">
 <div class="field"><label>Día</label>{{ form.dia_numero }}{{ form.dia_numero.errors }}</div>

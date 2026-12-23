@@ -1,19 +1,72 @@
 {% extends "dashboard/home.html" %}
-{% block page_title %}Mi registro diario de campo{% endblock %}
+{% block page_title %}Mi registro diario de campo<script>
+(function () {
+    const campo = document.getElementById("{{ form.dia_trabajado_campo.id_for_label }}");
+    const viaje = document.getElementById("{{ form.solo_viaje_traslado.id_for_label }}");
+    const conductor = document.getElementById("{{ form.es_conductor.id_for_label }}");
+    const salida = document.getElementById("bono-estimado");
+    const tarifaCampo = {% if rol == "LIDER" %}90000{% else %}75000{% endif %};
+    function calcular() {
+        if (campo.checked === viaje.checked) {
+            salida.textContent = "Selecciona una condición principal";
+            return;
+        }
+        const total = (campo.checked ? tarifaCampo : 70000) + (conductor.checked ? 10000 : 0);
+        salida.textContent = "$ " + new Intl.NumberFormat("es-CO").format(total);
+    }
+    campo.addEventListener("change", function () { if (campo.checked) viaje.checked = false; calcular(); });
+    viaje.addEventListener("change", function () { if (viaje.checked) campo.checked = false; calcular(); });
+    conductor.addEventListener("change", calcular);
+    calcular();
+})();
+</script>
+{% endblock %}
 {% block content %}
 <style>
 .bono-card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;max-width:1200px}.info{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}.box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px}.checks{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.checks label{border:1px solid #dbeafe;border-radius:10px;padding:10px}.gastos{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:16px}.field label{display:block;font-weight:700;margin-bottom:5px}.form-control{width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:9px}.nota{background:#fff7ed;border:1px solid #fed7aa;padding:10px;border-radius:10px;margin:12px 0}@media(max-width:900px){.info,.checks,.gastos{grid-template-columns:1fr 1fr}}@media(max-width:600px){.info,.checks,.gastos{grid-template-columns:1fr}}
 </style>
 <div class="bono-card">
 <h2>PAW {{ servicio.paw.numero_paw }} · {{ servicio.paw.nombre_paw }}</h2>
-<div class="info"><div class="box"><strong>Técnico</strong><br>{{ request.user.get_full_name|default:request.user.username }}</div><div class="box"><strong>Rol</strong><br>{% if rol == 'LIDER' %}Líder{% else %}Apoyo{% endif %}</div><div class="box"><strong>Bono campo</strong><br><strong>${{ valor_bono|floatformat:0 }}</strong></div><div class="box"><strong>Fecha</strong><br>{{ fecha_hoy|date:"d/m/Y" }}</div></div>
-<div class="nota"><strong>La fecha es automática.</strong> Solo puedes registrar el día actual; no se permiten registros retroactivos.</div>
-{% if not dia_habilitado %}<div class="nota"><strong>Día pendiente:</strong> el especialista líder aún no ha registrado la actividad de hoy. Tu bono y tus gastos personales se habilitarán cuando lo haga.</div>{% endif %}
-<form method="post">{% csrf_token %}{{ form.non_field_errors }}
-<h3>Clasificación operativa</h3><div class="checks"><label>{{ form.dia_trabajado_campo }} Día trabajado</label><label>{{ form.salida_despues_mediodia }} Salida mediodía</label><label>{{ form.regreso_despues_6pm }} Regreso después de 6 pm</label><label>{{ form.solo_viaje_traslado }} Solo viaje</label></div>
+<div class="info"><div class="box"><strong>Técnico</strong><br>{{ request.user.get_full_name|default:request.user.username }}</div><div class="box"><strong>Rol</strong><br>{% if rol == 'LIDER' %}Líder{% else %}Apoyo{% endif %}</div><div class="box"><strong>Bono campo</strong><br><strong>${{ valor_bono|floatformat:0 }}</strong></div><div class="box"><strong>Periodo del PAW</strong><br>{{ servicio.fecha_inicio|date:"d/m/Y" }} — {{ servicio.fecha_fin|date:"d/m/Y"|default:"En curso" }}</div></div>
+<div class="nota">Puedes registrar días anteriores del PAW, incluso si el líder todavía no ha cargado la actividad. El registro queda pendiente de validación.</div>
+<form method="post">{% csrf_token %}
+{% if form.errors %}<div class="nota" role="alert">{{ form.errors }}</div>{% endif %}
+<div class="field" style="max-width:280px;margin-bottom:16px"><label for="{{ form.fecha.id_for_label }}">Fecha trabajada o de movilización</label>{{ form.fecha }}</div>
+<h3>Clasificación operativa</h3>
+<p>Marca trabajo en campo o solo movilización. Puedes combinarlo con las demás casillas según lo ocurrido.</p>
+<div class="checks">
+<label>{{ form.dia_trabajado_campo }} Trabajo en campo</label>
+<label>{{ form.solo_viaje_traslado }} Solo movilización ($70.000)</label>
+<label>{{ form.salida_despues_mediodia }} Salida después del mediodía</label>
+<label>{{ form.regreso_despues_6pm }} Regreso después de 6 pm</label>
+<label>{{ form.es_conductor }} Conductor (+$10.000)</label>
+</div>
+<p>La salida o el regreso no generan un segundo bono de movilización si trabajaste en campo.</p>
+<div class="box" style="margin-top:12px"><strong>Bono estimado:</strong> <strong id="bono-estimado" aria-live="polite">—</strong></div>
 <h3 style="margin-top:20px">Mis gastos del día</h3><div class="gastos">
 <div class="field"><label>Alojamiento</label>{{ form.alojamiento }}</div><div class="field"><label>Alimentación</label>{{ form.alimentacion }}</div><div class="field"><label>Hidratación</label>{{ form.hidratacion }}</div><div class="field"><label>Lavandería</label>{{ form.lavanderia }}</div>
 <div class="field"><label>Transporte personal</label>{{ form.transporte_personal }}</div>
 <div class="field"><label>{{ form.vuelo_ida_aplica }} Vuelo ida</label>{{ form.vuelo_ida_valor }}</div><div class="field"><label>{{ form.vuelo_regreso_aplica }} Vuelo regreso</label>{{ form.vuelo_regreso_valor }}</div><div class="field" style="grid-column:span 2"><label>Observación</label>{{ form.observaciones }}</div>
-</div><div style="margin-top:18px"><button class="btn" type="submit" {% if not dia_habilitado %}disabled style="opacity:.55;cursor:not-allowed"{% endif %}>Guardar mi registro de hoy</button> <a class="btn" href="{% url 'campo:mis_bonos' %}">Volver</a></div></form></div>
+</div><div style="margin-top:18px"><button class="btn" type="submit">Guardar registro</button> <a class="btn" href="{% url 'campo:mis_bonos' %}">Volver</a></div></form></div>
+<script>
+(function () {
+    const campo = document.getElementById("{{ form.dia_trabajado_campo.id_for_label }}");
+    const viaje = document.getElementById("{{ form.solo_viaje_traslado.id_for_label }}");
+    const conductor = document.getElementById("{{ form.es_conductor.id_for_label }}");
+    const salida = document.getElementById("bono-estimado");
+    const tarifaCampo = {% if rol == "LIDER" %}90000{% else %}75000{% endif %};
+    function calcular() {
+        if (campo.checked === viaje.checked) {
+            salida.textContent = "Selecciona una condición principal";
+            return;
+        }
+        const total = (campo.checked ? tarifaCampo : 70000) + (conductor.checked ? 10000 : 0);
+        salida.textContent = "$ " + new Intl.NumberFormat("es-CO").format(total);
+    }
+    campo.addEventListener("change", function () { if (campo.checked) viaje.checked = false; calcular(); });
+    viaje.addEventListener("change", function () { if (viaje.checked) campo.checked = false; calcular(); });
+    conductor.addEventListener("change", calcular);
+    calcular();
+})();
+</script>
 {% endblock %}

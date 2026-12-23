@@ -132,7 +132,7 @@
     <h2>Reporte bonos técnicos</h2>
 
     <p style="color:#64748b;margin-top:6px;">
-        Corte calculado por registros diarios de servicio de campo.
+        Corte de bonos individuales aprobados y registros históricos sin solicitud individual.
         Regla: del 28 al 27 de cada mes.
     </p>
 
@@ -167,6 +167,14 @@
         </div>
 
         <div class="bonos-card">
+            <small>Días solo movilización / histórica</small>
+            <strong>{{ total_dias_movilizacion }}</strong>
+        </div>
+        <div class="bonos-card">
+            <small>Días conductor</small>
+            <strong>{{ total_dias_conductor }}</strong>
+        </div>
+        <div class="bonos-card">
             <small>Total bonos</small>
             <strong>$ {{ total_general|floatformat:0 }}</strong>
         </div>
@@ -174,7 +182,7 @@
 
     <p style="color:#64748b;margin-bottom:18px;">
         Tarifa líder: $ {{ bono_lider|floatformat:0 }} / día ·
-        Tarifa apoyo: $ {{ bono_apoyo|floatformat:0 }} / día
+        Tarifa apoyo: $ {{ bono_apoyo|floatformat:0 }} / día · Solo movilización: $ {{ bono_movilizacion|floatformat:0 }} · Conductor: +$ {{ bono_conductor|floatformat:0 }}
     </p>
 
     {% for tecnico, data in resumen.items %}
@@ -185,7 +193,7 @@
                     <h3>{{ tecnico }}</h3>
                     <p style="color:#64748b;margin-top:6px;">
                         Días líder: <strong>{{ data.dias_lider }}</strong> ·
-                        Días apoyo: <strong>{{ data.dias_apoyo }}</strong>
+                        Días apoyo: <strong>{{ data.dias_apoyo }}</strong> · Movilización: <strong>{{ data.dias_movilizacion }}</strong> · Conductor: <strong>{{ data.dias_conductor }}</strong>
                     </p>
                 </div>
 
@@ -200,6 +208,7 @@
                 </a>
 
             </div>
+            </div>
 
             <div style="overflow-x:auto;">
                 <table>
@@ -211,7 +220,12 @@
                             <th>Nombre PAW</th>
                             <th>Campo</th>
                             <th>Rol</th>
-                            <th>Valor</th>
+                            <th>Clasificación</th>
+                            <th>Origen</th>
+                            <th>Bono campo</th>
+                            <th>Movilización</th>
+                            <th>Conductor</th>
+                            <th>Total</th>
                         </tr>
                     </thead>
 
@@ -224,7 +238,12 @@
                                 <td>{{ item.nombre|default:"-" }}</td>
                                 <td>{{ item.campo|default:"-" }}</td>
                                 <td>{{ item.rol }}</td>
-                                <td><strong>$ {{ item.valor|floatformat:0 }}</strong></td>
+                                <td>{{ item.clasificacion }}</td>
+                                <td>{{ item.fuente }}</td>
+                                <td>$ {{ item.bono_campo|floatformat:0 }}</td>
+                                <td>$ {{ item.bono_movilizacion|floatformat:0 }}</td>
+                                <td>$ {{ item.bono_conductor|floatformat:0 }}</td>
+                                <td><strong>$ {{ item.total_dia|floatformat:0 }}</strong></td>
                             </tr>
                         {% endfor %}
                     </tbody>

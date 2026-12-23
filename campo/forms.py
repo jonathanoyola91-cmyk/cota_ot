@@ -1,4 +1,6 @@
 from django import forms
+from django.utils import timezone
+from django.core.validators import MinValueValidator
 from .models import FieldService, FieldServiceDailyExpense
 
 
@@ -46,7 +48,39 @@ class AsignarTecnicosForm(forms.ModelForm):
         return servicio
 
 
+def fecha_maxima_servicio(servicio):
+    hoy = timezone.localdate()
+    return min(hoy, servicio.fecha_fin) if servicio.fecha_fin else hoy
+
+
+def validar_fecha_servicio(fecha, servicio):
+    if fecha > timezone.localdate():
+        raise forms.ValidationError("No se permiten fechas futuras.")
+    if servicio:
+        if fecha < servicio.fecha_inicio:
+            raise forms.ValidationError("La fecha no puede ser anterior al inicio del PAW.")
+        if servicio.estado == FieldService.Estado.FINALIZADO and not servicio.fecha_fin:
+            raise forms.ValidationError("Este PAW finalizado no tiene fecha de cierre. Consulte a Administración.")
+        if fecha > fecha_maxima_servicio(servicio):
+            raise forms.ValidationError("La fecha no puede ser posterior al cierre del PAW.")
+    return fecha
+
+
+def configurar_fecha(form, servicio):
+    form.fields["fecha"].widget.attrs["max"] = fecha_maxima_servicio(servicio).isoformat() if servicio else timezone.localdate().isoformat()
+    if servicio:
+        form.fields["fecha"].widget.attrs["min"] = servicio.fecha_inicio.isoformat()
+
+
 class FieldServiceDailyExpenseForm(forms.ModelForm):
+    def __init__(self, *args, servicio=None, **kwargs):
+        self.servicio = servicio
+        super().__init__(*args, **kwargs)
+        configurar_fecha(self, servicio)
+
+    def clean_fecha(self):
+        return validar_fecha_servicio(self.cleaned_data["fecha"], self.servicio)
+
     class Meta:
         model = FieldServiceDailyExpense
         fields = [
@@ -73,7 +107,7 @@ class FieldServiceDailyExpenseForm(forms.ModelForm):
         }
 
         widgets = {
-            "fecha": forms.DateInput(attrs={"type": "date", "class": "form-control"}),
+            "fecha": forms.DateInput(format="%Y-%m-%d", attrs={"type": "date", "class": "form-control"}),
             "dia_numero": forms.NumberInput(attrs={"class": "form-control", "min": 1, "readonly": "readonly"}),
             "actividades": forms.Textarea(attrs={
                 "class": "form-control",
@@ -117,15 +151,27 @@ class FieldServiceDailyExpenseForm(forms.ModelForm):
 from .models import FieldServiceBonusClaim
 
 class FieldServiceBonusClaimForm(forms.ModelForm):
+    def __init__(self, *args, servicio=None, **kwargs):
+        self.servicio = servicio
+        super().__init__(*args, **kwargs)
+        configurar_fecha(self, servicio)
+        for nombre in ("alojamiento", "alimentacion", "hidratacion", "lavanderia", "transporte_personal", "vuelo_ida_valor", "vuelo_regreso_valor"):
+            self.fields[nombre].min_value = 0
+            self.fields[nombre].validators.append(MinValueValidator(0))
+
+    def clean_fecha(self):
+        return validar_fecha_servicio(self.cleaned_data["fecha"], self.servicio)
+
     class Meta:
         model = FieldServiceBonusClaim
         fields = [
-            "dia_trabajado_campo", "salida_despues_mediodia", "regreso_despues_6pm",
-            "solo_viaje_traslado", "alojamiento", "alimentacion", "hidratacion", "lavanderia",
+            "fecha", "dia_trabajado_campo", "salida_despues_mediodia", "regreso_despues_6pm",
+            "solo_viaje_traslado", "es_conductor", "alojamiento", "alimentacion", "hidratacion", "lavanderia",
             "transporte_personal", "vuelo_ida_aplica", "vuelo_ida_valor",
             "vuelo_regreso_aplica", "vuelo_regreso_valor", "observaciones",
         ]
         widgets = {
+            "fecha": forms.DateInput(format="%Y-%m-%d", attrs={"type": "date", "class": "form-control"}),
             "alojamiento": forms.NumberInput(attrs={"class":"form-control", "step":"0.01", "min":"0"}),
             "alimentacion": forms.NumberInput(attrs={"class":"form-control", "step":"0.01", "min":"0"}),
             "hidratacion": forms.NumberInput(attrs={"class":"form-control", "step":"0.01", "min":"0"}),
@@ -138,10 +184,10 @@ class FieldServiceBonusClaimForm(forms.ModelForm):
 
     def clean(self):
         data = super().clean()
-        if not any(data.get(x) for x in ["dia_trabajado_campo", "salida_despues_mediodia", "regreso_despues_6pm", "solo_viaje_traslado"]):
-            raise forms.ValidationError("Selecciona al menos una condición del día.")
-        if data.get("solo_viaje_traslado"):
-            data["dia_trabajado_campo"] = False
-            data["salida_despues_mediodia"] = False
-            data["regreso_despues_6pm"] = False
+        trabajo = data.get("dia_trabajado_campo")
+        viaje = data.get("solo_viaje_traslado")
+        if trabajo and viaje:
+            raise forms.ValidationError("Seleccione trabajo en campo o solo movilización, no ambos. Puede combinar la condición principal con salida, regreso y conductor.")
+        if not trabajo and not viaje:
+            raise forms.ValidationError("Seleccione trabajo en campo o solo movilización.")
         return data
